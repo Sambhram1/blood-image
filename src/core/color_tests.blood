@@ -1,0 +1,21 @@
+namespace visual
+
+test "hex accepts all four lengths, either case, optional hash" {
+    let orange = Color.rgba8(255, 136, 0, 255)
+    assert Color.hex("#FF8800")? == orange
+    assert Color.hex("ff8800")? == orange
+    assert Color.hex("#f80")? == orange
+    assert Color.hex("#f808")? == Color.rgba8(255, 136, 0, 136)
+    assert Color.hex("#FF880080")? == Color.rgba8(255, 136, 0, 128)
+}
+
+test "hex refuses malformed text and reports it" {
+    for bad in ["", "#", "#12", "#12345", "#1234567", "#GG0000", "#12 456", "#é1234"] {
+        let got = try Color.hex(bad)
+        assert got == .Err(.InvalidColor { text: bad.clone() })
+    }
+}
+
+test "channels clamp into the unit range" {
+    assert Color.rgba(-1.0, 0.5, 2.0, 1.5) == Color { r: 0.0, g: 0.5, b: 1.0, a: 1.0 }
+}

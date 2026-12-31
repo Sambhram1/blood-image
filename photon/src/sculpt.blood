@@ -1,0 +1,92 @@
+namespace photon
+
+/// A body described by about how far a point is from its surface; negative inside. `melt`, `carve`,
+/// `egg` and `rod` build such distances.
+pub trait Form { fn distance(form: Self, p: V3) -> f32 }
+
+/// The surface where `form` is zero, as a mesh. Shapes blend with `melt`, so
+/// organic bodies need no joints. `cell` is the size of the smallest detail kept (surface nets).
+pub fn Mesh.sculpt<T: Form + std.Shareable>(form: T, lo: V3, hi: V3, cell: f32) -> Mesh needs { std.tasks.Tasks } {
+    let d = hi.sub(lo).scaled(1.0 / cell)
+    let nx = d.x.ceil().to_u64() + 1
+    let ny = d.y.ceil().to_u64() + 1
+    let nz = d.z.ceil().to_u64() + 1
+    let field: Vec<f32> = Vec.filled(nx * ny * nz, 0.0)
+    std.tasks.par_for_chunks_mut(mut field, nx * ny) { k, mut slab =>
+        for j in 0..ny {
+            for i in 0..nx { slab[j * nx + i] = form.distance(lo.add(v3(i.to_f32(), j.to_f32(), k.to_f32()).scaled(cell))) }
+        }
+    }
+    let steps = [1u64, nx, nx * ny]
+    let m = Mesh.empty()
+    let vertex: Vec<u32> = Vec.filled(nx * ny * nz, 0)
+    let h = cell * 0.5
+    for k in 0..nz - 1 {
+        for j in 0..ny - 1 {
+            for i in 0..nx - 1 {
+                let at = i + j * nx + k * nx * ny
+                let sum = V3 {}
+                let count: f32 = 0.0
+                for axis in 0..3u64 {
+                    let (b, c) = ((axis + 1) % 3, (axis + 2) % 3)
+                    for corner in 0..4u64 {
+                        let from = at + (corner % 2) * steps[b] + (corner / 2) * steps[c]
+                        let (p, q) = (field[from], field[from + steps[axis]])
+                        if (p < 0.0) == (q < 0.0) { continue }
+                        sum = sum.add(on_axis(axis, p / (p - q))).add(on_axis(b, (corner % 2).to_f32())).add(on_axis(c, (corner / 2).to_f32()))
+                        count += 1.0
+                    }
+                }
+                if count == 0.0 { continue }
+                let p = lo.add(v3(i.to_f32(), j.to_f32(), k.to_f32()).add(sum.scaled(1.0 / count)).scaled(cell))
+                let slope = v3(form.distance(p.add(v3(h, 0.0, 0.0))) - form.distance(p.sub(v3(h, 0.0, 0.0))), form.distance(p.add(v3(0.0, h, 0.0))) - form.distance(p.sub(v3(0.0, h, 0.0))), form.distance(p.add(v3(0.0, 0.0, h))) - form.distance(p.sub(v3(0.0, 0.0, h))))
+                vertex[at] = m.points.len().to_u32()
+                m.points.push(p)
+                m.normals.push(slope.unit())
+            }
+        }
+    }
+    for k in 1..nz - 1 {
+        for j in 1..ny - 1 {
+            for i in 1..nx - 1 {
+                let at = i + j * nx + k * nx * ny
+                for axis in 0..3u64 {
+                    if (field[at] < 0.0) == (field[at + steps[axis]] < 0.0) { continue }
+                    let (b, c) = (steps[(axis + 1) % 3], steps[(axis + 2) % 3])
+                    let q = [vertex[at], vertex[at - b], vertex[at - b - c], vertex[at - c]]
+                    m.faces.push((q[0], q[1], q[2]))
+                    m.faces.push((q[0], q[2], q[3]))
+                }
+            }
+        }
+    }
+    m
+}
+
+priv fn on_axis(axis: u64, v: f32) -> V3 { if axis == 0 { v3(v, 0.0, 0.0) } else if axis == 1 { v3(0.0, v, 0.0) } else { v3(0.0, 0.0, v) } }
+
+/// Joins two shapes with a soft seam about `soft` wide.
+pub fn melt(a: f32, b: f32, soft: f32) -> f32 {
+    let k = std.f32.max(soft - (a - b).abs(), 0.0) / soft
+    std.f32.min(a, b) - k * k * soft * 0.25
+}
+
+/// Removes shape `b` from `a`, with a soft edge.
+pub fn carve(a: f32, b: f32, soft: f32) -> f32 { -melt(-a, b, soft) }
+
+/// About the distance to an ellipsoid; negative inside.
+pub fn egg(p: V3, center: V3, radii: V3) -> f32 {
+    let q = p.sub(center)
+    let a = v3(q.x / radii.x, q.y / radii.y, q.z / radii.z)
+    let b = v3(a.x / radii.x, a.y / radii.y, a.z / radii.z)
+    let k = a.length()
+    if k <= 1e-6 { return -std.f32.min(radii.x, std.f32.min(radii.y, radii.z)) }
+    k * (k - 1.0) / b.length()
+}
+
+/// Distance to a rod from `a` to `b` whose radius goes from `ra` to `rb`.
+pub fn rod(p: V3, a: V3, b: V3, ra: f32, rb: f32) -> f32 {
+    let ab = b.sub(a)
+    let t = std.f32.clamp(p.sub(a).dot(ab) / ab.dot(ab), 0.0, 1.0)
+    p.sub(a.add(ab.scaled(t))).length() - (ra + (rb - ra) * t)
+}

@@ -1,0 +1,85 @@
+namespace examples.benchmark
+
+/// Renders the named designs, or all of them, and compares each with its reference image.
+///
+///     benchmark [--update] [name ...]
+///
+/// Prints a Markdown table row per design. Exits 1 when a render differs from its reference or
+/// has issues. Name a single design to get that design's own peak memory.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let update = false
+    let names: Vec<str> = []
+    for a in std.os.args() { if a == "--update" { update = true } else { names.push(a.clone()) } }
+    if names.is_empty() { names = ["minimal_poster", "luxury_ad", "fintech_promo", "editorial_cover", "infographic", "social_brutalist", "generative_art", "technical_drawing", "data_viz", "glass_layers", "type_poster", "large_format"] }
+    let status: u8 = 0
+    for name in names { if !measure(name, update)? { status = 1 } }
+    status
+}
+
+/// Small enough to keep in the repository, large enough to show a moved or missing element.
+const REFERENCE_SIDE: f32 = 360.0
+/// Different processors may round the last bit differently; anything more is a change.
+const TOLERANCE: i32 = 3
+
+priv fn measure(name: str, update: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let .Some(s) = scene(name)? else {
+        std.sys.Stdio.eprintln("benchmark: no design named \"$name\"")
+        return false
+    }
+    let options = visual.RenderOptions { scale: if name == "large_format" { 2.0 } else { 1.0 } }
+    let start = std.perf.now_ns()
+    let canvas = s.render_with(options)?
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    let path = "out/$name.png"
+    canvas.save(path)?
+    let bytes = std.sys.Fs.read(path)?.len()
+    let issues = s.inspect(canvas).len()
+    let peak = (std.perf.peak_rss_bytes() ?? 0) / 1_048_576
+
+    let small = shrink(canvas)?
+    let kept = "examples/reference/$name.png"
+    if update { small.save(kept)? }
+    let difference = if std.sys.Fs.exists(kept)? { largest_difference(small, visual.Canvas.read(kept)?) } else { 255 }
+    let same = difference <= TOLERANCE
+    std.sys.Stdio.write_out("| $name | ${canvas.width()} x ${canvas.height()} | $ms | $peak | ${bytes / 1024} | $issues | ${if same { "matches" } else { "DIFFERS by $difference" }} |\n")?
+    same && issues == 0
+}
+
+priv fn scene(name: str) -> Option<visual.Scene> needs { std.sys.Fs } fails { visual.Error, std.sys.IoError } {
+    let fonts = visual.Fonts.load("assets/fonts")?
+    .Some(match name {
+        "minimal_poster" => examples.minimal_poster.draw(move fonts)?
+        "luxury_ad" => examples.luxury_ad.draw(move fonts)?
+        "fintech_promo" | "large_format" => examples.fintech_promo.draw(move fonts)?
+        "editorial_cover" => examples.editorial_cover.draw(move fonts)?
+        "infographic" => examples.infographic.draw(move fonts)?
+        "social_brutalist" => examples.social_brutalist.draw(move fonts)?
+        "generative_art" => examples.generative_art.draw()?
+        "technical_drawing" => examples.technical_drawing.draw(move fonts)?
+        "data_viz" => examples.data_viz.draw(move fonts)?
+        "glass_layers" => examples.glass_layers.draw(move fonts)?
+        "type_poster" => examples.type_poster.draw(move fonts)?
+        _ => return .None
+    })
+}
+
+priv fn shrink(c: visual.Canvas) -> visual.Canvas fails { visual.Error } {
+    let k = REFERENCE_SIDE / std.f32.max(c.width().to_f32(), c.height().to_f32())
+    let s = visual.Scene.new((c.width().to_f32() * k).round().to_u32(), (c.height().to_f32() * k).round().to_u32(), visual.Fonts.new())?
+    s.picture(c, s.frame())
+    s.render()?
+}
+
+/// The largest difference in any 8-bit channel; 255 when the sizes differ.
+priv fn largest_difference(a: visual.Canvas, b: visual.Canvas) -> i32 {
+    if a.width() != b.width() || a.height() != b.height() { return 255 }
+    let x = a.to_raster(.Rgba8)
+    let y = b.to_raster(.Rgba8)
+    let most: i32 = 0
+    for row in 0..a.height() {
+        let p = x.row(row)
+        let q = y.row(row)
+        for i in 0..p.len() { most = std.num.max(most, (p[i].to_i32() - q[i].to_i32()).abs()) }
+    }
+    most
+}

@@ -1,0 +1,23 @@
+namespace visual
+
+/// Renders, saves, and prints one line per issue: what most programs end with.
+///
+/// Output: `issue <Severity> <Kind> | <subject> | <detail>` lines, then
+/// `saved <path> | <width> x <height> | <milliseconds> ms`.
+pub fn finish(s: Scene, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    finish_with(s, path, RenderOptions {})?
+}
+
+pub fn finish_with(s: Scene, path: str, options: RenderOptions) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let canvas = s.render_with(options)?
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    canvas.save(path)?
+    for i in s.inspect(canvas) {
+        std.sys.Stdio.write_out("issue ${plain_name("${i.severity}")} ${plain_name("${i.kind}")} | ${i.subject} | ${i.detail}\n")?
+    }
+    std.sys.Stdio.write_out("saved $path | ${canvas.width} x ${canvas.height} | $ms ms\n")?
+}
+
+/// `Severity.Warning` reads as `Warning`.
+priv fn plain_name(shown: str) -> str { shown[(shown.find(".") ?? 0) + 1..] }

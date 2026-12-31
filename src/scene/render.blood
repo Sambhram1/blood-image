@@ -1,0 +1,153 @@
+namespace visual
+
+/// Sample lines per pixel row. `Draft` is for fast iteration, `Best` for final artwork.
+@derive(Copy, Eq, Show)
+pub enum Quality { Draft, Standard, Best }
+
+/// `scale` renders the same scene at another resolution: 2.0 doubles both dimensions.
+/// `supersample` renders that many times larger and averages down, which also smooths textures.
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub quality: Quality = .Standard
+    pub scale: f32 = 1.0
+    pub supersample: u32 = 1
+}
+
+pub fn Scene.render(s: Scene) -> Canvas fails { Error } { s.render_with(RenderOptions {})? }
+
+/// Draws the scene on the CPU. The same scene and options always give the same pixels.
+pub fn Scene.render_with(s: Scene, options: RenderOptions) -> Canvas fails { Error } {
+    let factor = std.num.clamp(options.supersample, 1, 8)
+    let width = (s.width.to_f32() * options.scale).round().to_u32()
+    let height = (s.height.to_f32() * options.scale).round().to_u32()
+    check_size(width, height)?
+    let target = Canvas.new(width * factor, height * factor)?
+    let lines = match options.quality {
+        .Draft => 4u32
+        .Standard => 16
+        .Best => 64
+    }
+    let zoom = options.scale * factor.to_f32()
+    draw_nodes(mut target, s.nodes, Transform.scale_by(zoom, zoom), lines)?
+    if factor == 1 { target } else { average_down(target, factor)? }
+}
+
+priv fn draw_nodes(mut target: Canvas, nodes: [Node], t: Transform, lines: u32) fails { Error } {
+    for node in nodes {
+        match node {
+            .Shape { path, paint, rule, blend } => {
+                paint_coverage(mut target, cover_path(path, t, rule, target.width, target.height, lines), shader_of(paint, t), blend)
+            }
+            .Text { path, paint, .. } => {
+                paint_coverage(mut target, cover_path(path, t, .NonZero, target.width, target.height, lines), shader_of(paint, t), .Normal)
+            }
+            .Picture { picture, frame } => draw_picture(mut target, picture, frame, t, lines)
+            .Backdrop { path, sigma } => {
+                let c = cover_path(path, t, .NonZero, target.width, target.height, lines)
+                let soft = target.px.clone()
+                gaussian(mut soft, target.width.to_u64(), target.height.to_u64(), 4, sigma * t.mean_scale(), .Extend)
+                for y in 0..c.h {
+                    for x in 0..c.w {
+                        let k = c.values[(y * c.w + x).to_u64()]
+                        let i = target.offset(c.x + x, c.y + y)
+                        for n in i..i + 4 { target.px[n] = target.px[n] + (soft[n] - target.px[n]) * k }
+                    }
+                }
+            }
+            .Group { layer, children } => {
+                let inner = layer.transform.then(t)
+                let plain = layer.opacity >= 1.0 && layer.blend == .Normal && layer.effects.is_empty() && layer.clip.is_none() && layer.mask.is_none()
+                if plain { draw_nodes(mut target, children, inner, lines)? } else { draw_layer(mut target, layer, children, inner, lines)? }
+            }
+        }
+    }
+}
+
+priv fn draw_layer(mut target: Canvas, layer: Layer, children: [Node], t: Transform, lines: u32) fails { Error } {
+    let own = Canvas.new(target.width, target.height)?
+    draw_nodes(mut own, children, t, lines)?
+    for e in layer.effects { apply_effect(mut own, e, t.mean_scale()) }
+    if layer.clip is .Some(path) {
+        let c = cover_path(path, t, .NonZero, own.width, own.height, lines)
+        for y in 0..own.height {
+            for x in 0..own.width {
+                let inside = x >= c.x && y >= c.y && x < c.x + c.w && y < c.y + c.h
+                let k = if inside { c.values[((y - c.y) * c.w + (x - c.x)).to_u64()] } else { 0.0 }
+                if k < 1.0 { fade_pixel(mut own, own.offset(x, y), k) }
+            }
+        }
+    }
+    if layer.mask is .Some(paint) {
+        let s = shader_of(paint, t)
+        for y in 0..own.height {
+            for x in 0..own.width { fade_pixel(mut own, own.offset(x, y), shade(s, x, y).a) }
+        }
+    }
+    let opacity = unit(layer.opacity)
+    let i: u64 = 0
+    while i < own.px.len() {
+        if own.px[i + 3] > 0.0 { target.put(i, composite(target.at(i), own.at(i), opacity, layer.blend)) }
+        i += 4
+    }
+}
+
+priv fn fade_pixel(mut c: Canvas, i: u64, k: f32) {
+    for n in i..i + 4 { c.px[n] = c.px[n] * k }
+}
+
+priv fn cover_path(path: Path, t: Transform, rule: FillRule, width: u32, height: u32, lines: u32) -> Coverage {
+    rasterize(flatten(path, t, 0.05), rule, width, height, lines)
+}
+
+priv fn paint_coverage(mut target: Canvas, c: Coverage, s: Shader, blend: Blend) {
+    for y in 0..c.h {
+        for x in 0..c.w {
+            let k = c.values[(y * c.w + x).to_u64()]
+            if k <= 0.0 { continue }
+            let i = target.offset(c.x + x, c.y + y)
+            target.put(i, composite(target.at(i), shade(s, c.x + x, c.y + y), k, blend))
+        }
+    }
+}
+
+/// Averages enough samples per output pixel that shrinking a picture does not alias.
+priv fn draw_picture(mut target: Canvas, picture: Canvas, frame: Rect, t: Transform, lines: u32) {
+    if frame.w <= 0.0 || frame.h <= 0.0 { return }
+    let to_picture = Transform.scale_by(frame.w / picture.width.to_f32(), frame.h / picture.height.to_f32()).translate(frame.x, frame.y).then(t)
+    let .Some(back) = to_picture.inverse() else { return }
+    let c = cover_path(Path.rect(frame), t, .NonZero, target.width, target.height, lines)
+    let n = std.f32.clamp(back.mean_scale().ceil(), 1.0, 16.0).to_u32()
+    let right = picture.width.to_f32() - 0.5
+    let bottom = picture.height.to_f32() - 0.5
+    for y in 0..c.h {
+        for x in 0..c.w {
+            let k = c.values[(y * c.w + x).to_u64()]
+            if k <= 0.0 { continue }
+            let sum = Pixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            for j in 0..n * n {
+                let p = back.apply(Point.at(
+                    (c.x + x).to_f32() + ((j % n).to_f32() + 0.5) / n.to_f32(),
+                    (c.y + y).to_f32() + ((j / n).to_f32() + 0.5) / n.to_f32(),
+                ))
+                // Clamping to pixel centres keeps the frame's edge from fading out.
+                let q = bilinear(picture, std.f32.max(std.f32.min(p.x, right), 0.5), std.f32.max(std.f32.min(p.y, bottom), 0.5))
+                sum = Pixel { r: sum.r + q.r, g: sum.g + q.g, b: sum.b + q.b, a: sum.a + q.a }
+            }
+            let i = target.offset(c.x + x, c.y + y)
+            target.put(i, composite(target.at(i), scale_pixel(sum, 1.0 / (n * n).to_f32()), k, .Normal))
+        }
+    }
+}
+
+priv fn average_down(c: Canvas, factor: u32) -> Canvas fails { Error } {
+    let out = Canvas.new(c.width / factor, c.height / factor)?
+    let k = 1.0 / (factor * factor).to_f32()
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let to = out.offset(x / factor, y / factor)
+            let from = c.offset(x, y)
+            for n in 0..4u64 { out.px[to + n] += c.px[from + n] * k }
+        }
+    }
+    out
+}

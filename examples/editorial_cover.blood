@@ -1,0 +1,49 @@
+namespace examples.editorial_cover
+
+/// Magazine cover: a paper-cut landscape under a serif masthead.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1080, 1400, move fonts)?
+    let t = visual.Theme.of(.Editorial)
+    let cream = visual.Paint.of(0xFBF3E4)
+    s.background(visual.Paint.across(s.frame(), 180.0, visual.stops([visual.Color.of(0x1F3B4D), visual.Color.of(0x3F6B74), visual.Color.of(0xD98E5F), visual.Color.of(0xF2C48D)])).mixed_in(.Oklab))
+    s.group(visual.Layer { name: "sun", effects: [.OuterGlow { sigma: 60.0, color: visual.Color.rgba(1.0, 0.84, 0.58, 0.8), strength: 1.3 }] }) { mut g =>
+        g.fill(visual.Path.circle(700.0, 700.0, 124.0), visual.Paint.of(0xFFE9C2))
+    }
+    let hills = [visual.Color.of(0xC9785A), visual.Color.of(0x9C4F48), visual.Color.of(0x63354A), visual.Color.of(0x38243F), visual.Color.of(0x1B1530)]
+    for i in 0..hills.len() { ridge(mut s, 770.0 + i.to_f32() * 118.0, 150.0 - i.to_f32() * 12.0, i.to_f32() * 7.31, hills[i]) }
+    s.film_grain(0.07, 21)
+
+    let style = t.display_at(100.0)
+    let size = s.fonts().size_to_fit("Meridian", style, 940.0)?
+    let _ = s.text("Meridian", 540.0, 262.0, visual.TextStyle { size, align: .Center, ..style }, cream)?
+    s.rule(visual.Point.at(70.0, 312.0), visual.Point.at(1010.0, 312.0), visual.Color.of(0xFBF3E4), 1.5)
+    let label = t.label_at(17.0)
+    let _ = s.text("ISSUE 31", 70.0, 344.0, label, cream)?
+    let _ = s.text("THE SLOW ISSUE", 540.0, 344.0, label.aligned(.Center), cream)?
+    let _ = s.text("AUTUMN 2026", 1010.0, 344.0, label.aligned(.Right), cream)?
+
+    let _ = s.text("Walking the\nlast quiet ridge", 70.0, 1190.0, visual.TextStyle { family: "Visual Serif", italic: true, size: 74.0, line_height: 1.04 }, cream)?
+    let _ = s.text_box("Nine days on foot across the Serra, with no signal and one good map", visual.Rect.new(72.0, 1290.0, 430.0, 70.0), visual.TextStyle { size: 21.0, line_height: 1.4 }, cream)?
+    let _ = s.text("Bread at altitude\nA letter from Tbilisi\nHow to mend a wall", 1010.0, 1298.0, visual.TextStyle { size: 21.0, line_height: 1.5, align: .Right }, cream)?
+    s
+}
+
+/// One layer of cut paper: a noisy skyline with a soft shadow on the layer behind.
+priv fn ridge(mut s: visual.Scene, base: f32, height: f32, phase: f32, color: visual.Color) {
+    let noise = visual.Texture { kind: .Fbm, scale: 420.0, seed: 40, contrast: 1.5 }
+    let p = visual.Path.new()
+    p.move_to(-20.0, 1420.0)
+    for i in 0..113u32 {
+        let x = i.to_f32() * 10.0 - 20.0
+        p.line_to(x, base - (noise.value(x + phase * 300.0, phase * 170.0, 1.0) - 0.5) * height * 2.6)
+    }
+    p.line_to(1110.0, 1420.0)
+    p.close()
+    s.group(visual.Layer { name: "ridge", bleeds: true, effects: [.DropShadow { dx: 0.0, dy: -7.0, sigma: 13.0, color: visual.Color.rgba(0.08, 0.03, 0.1, 0.42) }] }) { mut g =>
+        g.fill(p, visual.Paint.linear(visual.Point.at(0.0, base - height), visual.Point.at(0.0, base + 260.0), visual.stops([color.mix(visual.Color.of(0xF2C48D), 0.12), color])))
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/editorial_cover.png")?
+}

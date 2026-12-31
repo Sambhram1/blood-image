@@ -1,0 +1,63 @@
+namespace visual
+
+/// How a source mixes with what is below it, as defined by W3C Compositing and Blending.
+@derive(Copy, Eq, Show)
+pub enum Blend { Normal, Multiply, Screen, Overlay, SoftLight, HardLight, Difference, Darken, Lighten, ColorDodge, ColorBurn, Add }
+
+/// Composites `src`, scaled by `cover`, over `dst`. Both are premultiplied.
+priv fn composite(dst: Pixel, src: Pixel, cover: f32, blend: Blend) -> Pixel {
+    let sa = src.a * cover
+    let keep = 1.0 - sa
+    match blend {
+        .Normal => Pixel { r: src.r * cover + dst.r * keep, g: src.g * cover + dst.g * keep, b: src.b * cover + dst.b * keep, a: sa + dst.a * keep }
+        .Add => Pixel {
+            r: std.f32.min(dst.r + src.r * cover, 1.0)
+            g: std.f32.min(dst.g + src.g * cover, 1.0)
+            b: std.f32.min(dst.b + src.b * cover, 1.0)
+            a: std.f32.min(dst.a + sa, 1.0)
+        }
+        _ => {
+            if sa <= 0.0 { return dst }
+            Pixel {
+                r: blend_channel(dst.r, dst.a, src.r / src.a, src.r * cover, sa, blend)
+                g: blend_channel(dst.g, dst.a, src.g / src.a, src.g * cover, sa, blend)
+                b: blend_channel(dst.b, dst.a, src.b / src.a, src.b * cover, sa, blend)
+                a: sa + dst.a * keep
+            }
+        }
+    }
+}
+
+/// `d` and `s_pre` are premultiplied, `s` is straight.
+priv fn blend_channel(d: f32, da: f32, s: f32, s_pre: f32, sa: f32, blend: Blend) -> f32 {
+    let below = if da > 0.0 { std.f32.min(d / da, 1.0) } else { 0.0 }
+    (1.0 - da) * s_pre + sa * da * blend_value(below, s, blend) + (1.0 - sa) * d
+}
+
+priv fn blend_value(b: f32, s: f32, blend: Blend) -> f32 {
+    match blend {
+        .Normal => s
+        .Add => std.f32.min(b + s, 1.0)
+        .Multiply => b * s
+        .Screen => b + s - b * s
+        .Overlay => hard_light(s, b)
+        .HardLight => hard_light(b, s)
+        .Difference => (b - s).abs()
+        .Darken => std.f32.min(b, s)
+        .Lighten => std.f32.max(b, s)
+        .ColorDodge => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f32.min(b / (1.0 - s), 1.0) }
+        .ColorBurn => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.f32.min((1.0 - b) / s, 1.0) }
+        .SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+    }
+}
+
+priv fn hard_light(b: f32, s: f32) -> f32 {
+    if s <= 0.5 { 2.0 * b * s } else { 1.0 - 2.0 * (1.0 - b) * (1.0 - s) }
+}

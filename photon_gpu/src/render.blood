@@ -1,0 +1,248 @@
+namespace photon_gpu
+
+/// Windows' way to find a library's functions by name, so that a computer without OpenCL gets an
+/// error it can handle instead of a program that does not start.
+extern service Library {
+    fn open(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
+    fn find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+}
+
+/// The few OpenCL 1.2 calls a renderer needs. The first argument is the function's address. Objects
+/// are addresses too; 0 is none.
+extern service Cl {
+    @indirect fn platforms(fp: u64, most: u32, @ptr mut out: [u64], mut found: u32) -> i32
+    @indirect fn devices(fp: u64, platform: u64, kind: u64, most: u32, @ptr mut out: [u64], mut found: u32) -> i32
+    @indirect fn device_info(fp: u64, device: u64, what: u32, size: u64, @ptr mut out: [u8], used: u64) -> i32
+    @indirect fn context(fp: u64, properties: u64, count: u32, @ptr devices: [u64], notify: u64, data: u64, mut error: i32) -> u64
+    @indirect fn queue(fp: u64, context: u64, device: u64, properties: u64, mut error: i32) -> u64
+    @indirect fn program(fp: u64, context: u64, count: u32, @ptr sources: [u64], @ptr lengths: [u64], mut error: i32) -> u64
+    @indirect fn build(fp: u64, program: u64, count: u32, @ptr devices: [u64], options: std.ffi.CStr, notify: u64, data: u64) -> i32
+    @indirect fn build_info(fp: u64, program: u64, device: u64, what: u32, size: u64, @ptr mut out: [u8], mut used: u64) -> i32
+    @indirect fn kernel(fp: u64, program: u64, name: std.ffi.CStr, mut error: i32) -> u64
+    @indirect fn buffer_f32(fp: u64, context: u64, flags: u64, size: u64, @ptr data: [f32], mut error: i32) -> u64
+    @indirect fn buffer_u32(fp: u64, context: u64, flags: u64, size: u64, @ptr data: [u32], mut error: i32) -> u64
+    @indirect fn argument(fp: u64, kernel: u64, index: u32, size: u64, @ptr value: [u64]) -> i32
+    @indirect fn run(fp: u64, queue: u64, kernel: u64, axes: u32, @ptr offset: [u64], @ptr size: [u64], group: u64, waits: u32, wait_list: u64, event: u64) -> i32
+    @indirect fn read_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [f32], waits: u32, wait_list: u64, event: u64) -> i32
+    @indirect fn read_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u32], waits: u32, wait_list: u64, event: u64) -> i32
+    @indirect fn finish(fp: u64, queue: u64) -> i32
+    @indirect fn release(fp: u64, object: u64) -> i32
+}
+
+/// Why the card could not render. `NoDevice`: use `World.render` instead.
+@derive(Eq, Show)
+pub enum Trouble {
+    NoDevice(str)
+    Compile(str)
+    /// An OpenCL call failed with this code.
+    Call { name: str, code: i32 }
+}
+
+/// A finished film and what made it.
+pub struct Shot { pub film: photon.Film, pub device: str, pub setup_ms: u64, pub render_ms: u64 }
+
+priv const GPU: u64 = 4
+
+priv const DEVICE_NAME: u32 = 0x102B
+
+priv const DEVICE_BOARD_AMD: u32 = 0x4038
+
+priv const SHARES_MEMORY: u32 = 0x1035
+
+priv const BUILD_LOG: u32 = 0x1183
+
+/// Read-only or read-write, filled from the array given.
+priv const READ_COPY: u64 = 36
+
+priv const WRITE_COPY: u64 = 33
+
+/// Time that one piece of work should take. Windows restarts a card that is busy for 2 seconds.
+priv const SLICE_MS: u64 = 250
+
+/// Samples per pass; `tolerance` is judged between passes. The processor does the same.
+priv const PASS: u32 = 16
+
+priv fn done(name: str, code: i32) fails { Trouble } { if code != 0 { fail Trouble.Call { name: name.clone(), code } } }
+
+priv fn address(library: u64, name: str) -> u64 needs { Library } fails { Trouble } {
+    let at = provide { std.mem.Arena } { Library.find(library, std.ffi.CStr.from_str(name) catch { _ => fail Trouble.NoDevice("bad name") }) }
+    if at == 0 { fail Trouble.NoDevice("OpenCL has no $name") }
+    at
+}
+
+/// The graphics card with its own memory if there is one, else the first.
+priv fn choose(library: u64) -> (u64, str) needs { Library, Cl, std.Unsafe } fails { Trouble } {
+    let list = address(library, "clGetPlatformIDs")?
+    let ask = address(library, "clGetDeviceIDs")?
+    let info = address(library, "clGetDeviceInfo")?
+    let homes: [u64; 8] = [0; 8]
+    let count: u32 = 0
+    if Cl.platforms(list, 8, mut homes, mut count) != 0 { fail Trouble.NoDevice("no OpenCL driver") }
+    let best: u64 = 0
+    let best_own = false
+    for i in 0..std.num.min(count, 8).to_u64() {
+        let cards: [u64; 8] = [0; 8]
+        let found: u32 = 0
+        if Cl.devices(ask, homes[i], GPU, 8, mut cards, mut found) != 0 { continue }
+        for k in 0..std.num.min(found, 8).to_u64() {
+            let shared: [u8; 4] = [0; 4]
+            let _ = Cl.device_info(info, cards[k], SHARES_MEMORY, 4, mut shared, 0)
+            let own = shared[0] == 0
+            if best == 0 || own && !best_own {
+                best = cards[k]
+                best_own = own
+            }
+        }
+    }
+    if best == 0 { fail Trouble.NoDevice("no graphics card with OpenCL") }
+    let name = text_of(info, best, DEVICE_BOARD_AMD)
+    if name == "" { name = text_of(info, best, DEVICE_NAME) }
+    (best, name)
+}
+
+priv fn text_of(info: u64, device: u64, what: u32) -> str needs { Cl, std.Unsafe } {
+    let raw: Vec<u8> = Vec.filled(256, 0)
+    if Cl.device_info(info, device, what, 256, mut raw, 0) != 0 { return "" }
+    until_zero(raw)
+}
+
+priv fn until_zero(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in raw {
+        if b == 0 { break }
+        out.push(b)
+    }
+    str.from_utf8(out) ?? ""
+}
+
+/// Everything opened on the card, with the function that closes each.
+priv struct Session { library: u64, held: Vec<(u64, u64)> }
+
+priv fn Session.keep(mut s: Session, close: str, object: u64) -> u64 needs { Library } fails { Trouble } {
+    s.held.push((address(s.library, close)?, object))
+    object
+}
+
+priv fn Session.close(s: Session) needs { Cl, std.Unsafe } {
+    for i in 0..s.held.len() {
+        let (close, object) = s.held[s.held.len() - 1 - i]
+        let _ = Cl.release(close, object)
+    }
+}
+
+/// Renders like `photon.World.render`, from the same samples, on the graphics card.
+pub fn render(w: photon.World, options: photon.RenderOptions) -> Shot needs { Library, Cl, std.Unsafe, std.tasks.Tasks } fails { Trouble } {
+    let library = Library.open(c"OpenCL.dll")
+    if library == 0 { fail Trouble.NoDevice("OpenCL is not installed") }
+    let s = Session { library, held: [] }
+    let result = try s.work(w, options)
+    s.close()
+    result?
+}
+
+priv fn Session.work(mut s: Session, w: photon.World, options: photon.RenderOptions) -> Shot needs { Library, Cl, std.Unsafe, std.tasks.Tasks } fails { Trouble } {
+    let t0 = std.perf.now_ns()
+    let lib = s.library
+    let (device, name) = choose(lib)?
+    let error: i32 = 0
+    let context = Cl.context(address(lib, "clCreateContext")?, 0, 1, [device], 0, 0, mut error)
+    done("clCreateContext", error)?
+    let _ = s.keep("clReleaseContext", context)?
+    let queue = Cl.queue(address(lib, "clCreateCommandQueue")?, context, device, 0, mut error)
+    done("clCreateCommandQueue", error)?
+    let _ = s.keep("clReleaseCommandQueue", queue)?
+    let kernel = s.compile(context, device)?
+
+    let p = w.parcel(options)
+    let film: Vec<f32> = Vec.filled(p.width.to_u64() * p.height.to_u64() * photon.FILM_PARTS, 0.0)
+    let make = address(lib, "clCreateBuffer")?
+    // In the order of the kernel's arguments.
+    let slots: [u64; 15] = [0; 15]
+    for i in 0..15u64 {
+        slots[i] = match i {
+            0 => floats(make, context, p.settings, READ_COPY)?
+            1 => floats(make, context, p.bounds, READ_COPY)?
+            2 => wholes(make, context, p.children, READ_COPY)?
+            3 => wholes(make, context, p.order, READ_COPY)?
+            4 => floats(make, context, p.shapes, READ_COPY)?
+            5 => floats(make, context, p.shades, READ_COPY)?
+            6 => wholes(make, context, p.balls, READ_COPY)?
+            7 => floats(make, context, p.hairs, READ_COPY)?
+            8 => floats(make, context, p.materials, READ_COPY)?
+            9 => floats(make, context, p.panels, READ_COPY)?
+            10 => wholes(make, context, p.pictures, READ_COPY)?
+            11 => floats(make, context, p.texels, READ_COPY)?
+            12 => floats(make, context, p.kept, READ_COPY)?
+            13 => floats(make, context, film, WRITE_COPY)?
+            _ => wholes(make, context, [0], WRITE_COPY)?
+        }
+        let _ = s.keep("clReleaseMemObject", slots[i])?
+    }
+    let set = address(lib, "clSetKernelArg")?
+    for i in 0..15u64 { done("clSetKernelArg", Cl.argument(set, kernel, i.to_u32(), 8, [slots[i]]))? }
+
+    let t1 = std.perf.now_ns()
+    let start = address(lib, "clEnqueueNDRangeKernel")?
+    let wait = address(lib, "clFinish")?
+    let read = address(lib, "clEnqueueReadBuffer")?
+    let first: u32 = 0
+    let rows: u64 = 8
+    while first < p.samples {
+        let last = std.num.min(first + PASS, p.samples)
+        done("clSetKernelArg", Cl.argument(set, kernel, 15, 4, [first.to_u64()]))?
+        done("clSetKernelArg", Cl.argument(set, kernel, 16, 4, [last.to_u64()]))?
+        let y: u64 = 0
+        while y < p.height.to_u64() {
+            let n = std.num.min(rows, p.height.to_u64() - y)
+            let before = std.perf.now_ns()
+            done("clEnqueueNDRangeKernel", Cl.run(start, queue, kernel, 2, [0, y], [p.width.to_u64(), n], 0, 0, 0, 0))?
+            done("clFinish", Cl.finish(wait, queue))?
+            y += n
+            // Aim at an even time per slice, but grow with care: the next rows may be harder.
+            let took = std.num.max((std.perf.now_ns() - before) / 1_000_000, 1)
+            rows = std.num.max(std.num.min(rows * SLICE_MS / took, rows * 2), 1)
+        }
+        first = last
+    }
+    let trouble: [u32; 1] = [0]
+    done("clEnqueueReadBuffer", Cl.read_u32(read, queue, slots[14], 1, 0, 4, mut trouble, 0, 0, 0))?
+    if trouble[0] != 0 { fail Trouble.Compile("the scene's tree is too deep for the card; use World.render") }
+    done("clEnqueueReadBuffer", Cl.read_f32(read, queue, slots[13], 1, 0, film.len() * 4, mut film, 0, 0, 0))?
+    let t2 = std.perf.now_ns()
+    Shot { film: photon.Film.from_parts(p.width, p.height, p.exposure, film), device: name, setup_ms: (t1 - t0) / 1_000_000, render_ms: (t2 - t1) / 1_000_000 }
+}
+
+priv fn Session.compile(mut s: Session, context: u64, device: u64) -> u64 needs { Library, Cl, std.Unsafe } fails { Trouble } {
+    let error: i32 = 0
+    let make = address(s.library, "clCreateProgramWithSource")?
+    let program = provide { std.mem.Arena } {
+        let source = std.ffi.CStr.from_str(KERNEL) catch { _ => fail Trouble.Compile("the source holds a zero byte") }
+        Cl.program(make, context, 1, [source.as_ptr()], [source.len()], mut error)
+    }
+    done("clCreateProgramWithSource", error)?
+    let _ = s.keep("clReleaseProgram", program)?
+    if Cl.build(address(s.library, "clBuildProgram")?, program, 1, [device], c"-cl-std=CL1.2 -cl-mad-enable -cl-no-signed-zeros", 0, 0) != 0 {
+        let log: Vec<u8> = Vec.filled(20000, 0)
+        let used: u64 = 0
+        let _ = Cl.build_info(address(s.library, "clGetProgramBuildInfo")?, program, device, BUILD_LOG, 20000, mut log, mut used)
+        fail Trouble.Compile(until_zero(log))
+    }
+    let kernel = Cl.kernel(address(s.library, "clCreateKernel")?, program, c"render", mut error)
+    done("clCreateKernel", error)?
+    s.keep("clReleaseKernel", kernel)?
+}
+
+/// A card buffer that starts as a copy of `data`. OpenCL has no empty buffers, so none becomes one zero.
+priv fn floats(make: u64, context: u64, data: [f32], flags: u64) -> u64 needs { Cl, std.Unsafe } fails { Trouble } {
+    let error: i32 = 0
+    let b = if data.is_empty() { Cl.buffer_f32(make, context, flags, 16, [0.0f32, 0.0, 0.0, 0.0], mut error) } else { Cl.buffer_f32(make, context, flags, data.len() * 4, data, mut error) }
+    done("clCreateBuffer", error)?
+    b
+}
+
+priv fn wholes(make: u64, context: u64, data: [u32], flags: u64) -> u64 needs { Cl, std.Unsafe } fails { Trouble } {
+    let error: i32 = 0
+    let b = if data.is_empty() { Cl.buffer_u32(make, context, flags, 16, [0u32, 0, 0, 0], mut error) } else { Cl.buffer_u32(make, context, flags, data.len() * 4, data, mut error) }
+    done("clCreateBuffer", error)?
+    b
+}

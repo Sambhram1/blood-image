@@ -1,0 +1,137 @@
+namespace photon
+
+/// Colour that varies through space. Solid patterns are carved, not wrapped, so they have no seams.
+@derive(Copy, Eq, Show)
+pub enum Surface {
+    Plain(V3)
+    Checker { a: V3, b: V3, size: f32 }
+    /// Cloudy blend of two colours.
+    Mottled { a: V3, b: V3, scale: f32, seed: u32 = 1 }
+    Marble { base: V3, vein: V3, scale: f32, seed: u32 = 1 }
+    /// Growth rings around the y axis.
+    Wood { early: V3, late: V3, scale: f32, seed: u32 = 1 }
+    /// Picture `index` from `World.picture`, laid on the parallelogram `corner`, `right`, `down`.
+    /// Its transparent parts and everything outside it show `around`.
+    Picture { index: u32, corner: V3, right: V3, down: V3, around: V3 }
+}
+
+/// How a surface treats light. Lengths are in scene units; colours are linear (`photon.color`).
+@derive(Eq, Show)
+pub struct Material {
+    pub base: Surface = Surface.Plain(V3 { x: 0.8, y: 0.8, z: 0.8 })
+    /// 0 for everything but bare metal. Metal reflects in its base colour.
+    pub metallic: f32 = 0.0
+    /// 0 mirror, 0.2 polished, 0.5 satin, 1 chalk.
+    pub roughness: f32 = 0.5
+    /// Cloudy variation of the roughness, such as fingerprints and wear.
+    pub smudges: f32 = 0.0
+    /// 1.5 for glass, plastic and lacquer, 1.33 water. 1 switches the shine off.
+    pub ior: f32 = 1.5
+    /// Share of light that enters instead of scattering: 1 for glass and liquids. The mesh must be closed.
+    pub transmission: f32 = 0.0
+    /// Colour removed per unit of length inside glass or liquid.
+    pub absorb: V3 = V3 {}
+    /// A smooth clear layer on top: lacquer, glaze, varnish.
+    pub coat: f32 = 0.0
+    /// Share of the scattered light that comes out on the far side: about 0.4 for leaves and grass,
+    /// which glow when lit from behind. For thin sheets, not closed bodies.
+    pub thin: f32 = 0.0
+    /// How far light of each colour spreads below the surface, in scene units: skin, wax, marble.
+    /// Red reaches furthest in skin. Needs a closed body; zero keeps light at the surface.
+    pub flesh: V3 = V3 {}
+    /// Light the surface gives off.
+    pub glow: V3 = V3 {}
+    /// Strength of small bumps, about 0.02 to 0.5, and their size.
+    pub bump: f32 = 0.0
+    pub bump_scale: f32 = 0.1
+}
+
+pub fn Material.plain(color: V3, roughness: f32) -> Material { Material { base: .Plain(color), roughness } }
+
+pub fn Material.metal(color: V3, roughness: f32) -> Material { Material { base: .Plain(color), roughness, metallic: 1.0 } }
+
+/// Clear glass. `tint` is what remains of white light after one unit of glass.
+pub fn Material.glass(tint: V3, ior: f32) -> Material {
+    Material { base: .Plain(v3(1.0, 1.0, 1.0)), roughness: 0.0, transmission: 1.0, ior, absorb: v3(-tint.x.ln(), -tint.y.ln(), -tint.z.ln()) }
+}
+
+priv const BUMP_NOISE: noise.Fractal = noise.Fractal { octaves: 4 }
+
+priv fn surface_color(w: World, s: Surface, p: V3) -> V3 {
+    match s {
+        .Plain(c) => c
+        .Checker { a, b, size } => {
+            // The offset keeps faces that lie exactly on a boundary from flickering.
+            let n = (p.x / size + 1e-3).floor() + (p.y / size + 1e-3).floor() + (p.z / size + 1e-3).floor()
+            if (n * 0.5).floor() * 2.0 == n { a } else { b }
+        }
+        .Mottled { a, b, scale, seed } => {
+            let v = noise.Noise { seed }.fractal3(p.x / scale, p.y / scale, p.z / scale, noise.Fractal {}).value
+            a.lerp(b, std.f32.clamp(v * 0.9 + 0.5, 0.0, 1.0))
+        }
+        .Marble { base, vein, scale, seed } => {
+            let n = noise.Noise { seed }
+            let q = p.scaled(1.0 / scale)
+            let warp = n.fractal3(q.x, q.y, q.z, noise.Fractal {}).value
+            let v = n.fractal3(q.x * 0.8 + warp * 1.6, q.y * 0.8 + warp, q.z * 1.6 + warp * 0.7, noise.Fractal { octaves: 5 }).value
+            let thin = std.f32.max(1.0 - v.abs() * 9.0, 0.0)
+            let cloud = std.f32.clamp(warp * 0.5 + 0.25, 0.0, 0.6)
+            base.lerp(vein, std.f32.clamp(thin * thin * 0.85 + cloud * 0.35, 0.0, 1.0))
+        }
+        .Wood { early, late, scale, seed } => {
+            let n = noise.Noise { seed }
+            let q = p.scaled(1.0 / scale)
+            let sway = n.fractal3(q.x * 0.6, q.y * 0.12, q.z * 0.6, noise.Fractal { octaves: 3 }).value
+            let ring = (q.x * q.x + q.z * q.z).sqrt() * 4.0 + sway * 2.2
+            let t = ring - ring.floor()
+            let fiber = n.perlin3(q.x * 40.0, q.y * 1.6, q.z * 40.0).value * 0.22
+            early.lerp(late, std.f32.clamp(t * t * t + fiber, 0.0, 1.0))
+        }
+        .Picture { index, corner, right, down, around } => {
+            let q = p.sub(corner)
+            let u = q.dot(right) / right.dot(right)
+            let v = q.dot(down) / down.dot(down)
+            if u < 0.0 || v < 0.0 || u >= 1.0 || v >= 1.0 { around } else { w.pictures[index.to_u64()].look_up(u, v, around) }
+        }
+    }
+}
+
+/// Smooth random variation through space, about -1 to 1, with features `size` units wide.
+pub fn cloud(p: V3, size: f32, seed: u32) -> f32 {
+    let q = p.scaled(1.0 / size)
+    noise.Noise { seed }.fractal3(q.x, q.y, q.z, noise.Fractal { octaves: 2 }).value * 1.6
+}
+
+/// A picture ready for lookups: linear colour, premultiplied, and coverage.
+struct Picture { w: u32, h: u32, texels: Vec<(V3, f32)> }
+
+fn Picture.of(c: visual.Canvas) -> Picture {
+    let texels: Vec<(V3, f32)> = []
+    for y in 0..c.height() {
+        for x in 0..c.width() {
+            let p = c.pixel(x, y) ?? visual.Color.transparent()
+            texels.push((from_srgb(p).scaled(p.a), p.a))
+        }
+    }
+    Picture { w: c.width(), h: c.height(), texels }
+}
+
+fn Picture.look_up(p: Picture, u: f32, v: f32, around: V3) -> V3 {
+    let x = std.f32.clamp(u * p.w.to_f32() - 0.5, 0.0, (p.w - 1).to_f32())
+    let y = std.f32.clamp(v * p.h.to_f32() - 0.5, 0.0, (p.h - 1).to_f32())
+    let x0 = x.to_u32()
+    let y0 = y.to_u32()
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let sum = V3 {}
+    let cover: f32 = 0.0
+    for j in 0..2u32 {
+        for i in 0..2u32 {
+            let k = (if i == 0 { 1.0 - fx } else { fx }) * (if j == 0 { 1.0 - fy } else { fy })
+            let t = p.texels[(std.num.min(y0 + j, p.h - 1) * p.w + std.num.min(x0 + i, p.w - 1)).to_u64()]
+            sum = sum.add(t.0.scaled(k))
+            cover += t.1 * k
+        }
+    }
+    sum.add(around.scaled(1.0 - cover))
+}

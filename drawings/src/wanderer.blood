@@ -1,0 +1,409 @@
+namespace drawings.wanderer
+
+priv const SUN_X: f32 = 430.0
+
+priv const SUN_Y: f32 = 590.0
+
+priv const HORIZON: f32 = 640.0
+
+/// A wanderer on a rooftop above a harbour city at sunset. The figure is in `wanderer_figure.blood`.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1920, 1080, move fonts)?
+    sky(mut s)
+    clouds(mut s)?
+    birds(mut s)
+    harbour(mut s)
+    city(mut s)
+    beams(mut s, 0.12)
+    rooftop(mut s)
+    figure(mut s)?
+    air(mut s)
+    s
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    shoot(draw(visual.Fonts.load("assets/fonts")?)?, "out/wanderer.png", visual.RenderOptions { quality: .Best, scale: 2.0 })?
+}
+
+priv fn c(rgb: u32) -> visual.Color { visual.Color.of(rgb) }
+
+/// An even random number in 0..1 for item `i`; each `lane` is its own series.
+priv fn rnd(i: u32, lane: u32) -> f32 {
+    let mask: u64 = 0xFFFFFFFF
+    let h = (i.to_u64() * 0x9E3779B1 + (lane.to_u64() + 77) * 0x85EBCA77) & mask
+    h = ((h ^ (h >> 15)) * 0x2C1B3C6D) & mask
+    h = ((h ^ (h >> 12)) * 0x297A2D39) & mask
+    ((h ^ (h >> 15)) >> 8).to_f32() / 16777216.0
+}
+
+priv fn sky(mut s: visual.Scene) {
+    let area = visual.Rect.new(0.0, 0.0, 1920.0, HORIZON + 20.0)
+    s.background(visual.Paint.of(0x1B1A44))
+    s.fill(visual.Path.rect(area), visual.Paint.across(area, 180.0, visual.stops([c(0x17173F), c(0x2C2A6B), c(0x5B3F8E), c(0xB2578A), c(0xF08A5D), c(0xFFC873)])).mixed_in(.Oklab))
+    s.fill_with(visual.Path.rect(area), visual.Paint.radial(visual.Point.at(SUN_X, SUN_Y), 900.0, visual.stops([c(0xFFD27A).faded(0.85), c(0xFF8A4A).faded(0.35), c(0xFF6A5A).faded(0.0)])), .NonZero, .Screen)
+    for i in 0..150u32 { s.fill(visual.Path.circle(rnd(i, 1) * 1920.0, rnd(i, 2) * rnd(i, 3) * 330.0, 0.5 + rnd(i, 4)), .Solid(c(0xDDE4FF).faded(0.25 + 0.5 * rnd(i, 5)))) }
+}
+
+/// Clouds, then the sun in front of their thin edges.
+priv fn clouds(mut s: visual.Scene) fails { visual.Error } {
+    s.picture(cloud_canvas()?, visual.Rect.new(0.0, 0.0, 1920.0, 670.0))
+    s.group(visual.Layer { name: "sun", effects: [.Blur { sigma: 2.5 }, .OuterGlow { sigma: 34.0, color: c(0xFFD48A), strength: 2.0 }] }) { mut g => g.fill(visual.Path.circle(SUN_X, SUN_Y, 44.0), visual.Paint.of(0xFFF6D8)) }
+}
+
+priv fn birds(mut s: visual.Scene) {
+    for i in 0..34u32 {
+        let x = 560.0 + rnd(i, 21) * 420.0 + (i % 3).to_f32() * 60.0
+        let y = 330.0 - (x - 560.0) * 0.28 + rnd(i, 22) * 110.0
+        let k = 4.0 + 9.0 * rnd(i, 23)
+        let lift = k * (0.25 + 0.6 * rnd(i, 24))
+        let p = visual.Path.new()
+        p.move_to(x - k, y - lift)
+        p.quad_to(x - k * 0.35, y - lift * 0.9, x, y)
+        p.quad_to(x + k * 0.35, y - lift * 0.9, x + k, y - lift * 0.8)
+        s.stroke(p, .Solid(c(0x231A46).faded(0.85)), visual.Stroke { width: 1.0 + k * 0.12, cap: .Round, join: .Round })
+    }
+}
+
+priv fn harbour(mut s: visual.Scene) {
+    for (base, tall, color, seed) in [(HORIZON, 120.0f32, 0xB0608Cu32, 31u32), (HORIZON + 4.0, 74.0, 0x7C4A86, 32)] {
+        let p = visual.Path.new()
+        p.move_to(-10.0, base)
+        let ridge = visual.Texture { kind: .Fbm, scale: 240.0, seed }
+        for i in 0..241u32 {
+            let x = i.to_f32() * 8.0
+            // The range opens where the sun goes down.
+            let gap = std.f32.clamp((x - SUN_X).abs() / 420.0, 0.12, 1.0)
+            p.line_to(x, base - tall * gap * std.f32.clamp(ridge.value(x, 10.0, 1.0) * 1.9 - 0.35, 0.05, 1.3))
+        }
+        p.line_to(1930.0, base)
+        p.close()
+        s.fill(p, visual.Paint.across(visual.Rect.new(0.0, base - tall, 1920.0, tall), 180.0, visual.stops([c(color), c(color).mix(c(0xFFA56B), 0.6)])))
+    }
+    let water = visual.Rect.new(0.0, HORIZON, 1920.0, 240.0)
+    s.fill(visual.Path.rect(water), visual.Paint.across(water, 180.0, visual.stops([c(0xF79A62), c(0xA85A86), c(0x47408A), c(0x252657)])).mixed_in(.Oklab))
+    for i in 0..620u32 {
+        let d = rnd(i, 41)
+        let y = HORIZON + 2.0 + d * d * 210.0
+        let spread = 30.0 + d * 210.0
+        let x = SUN_X + (rnd(i, 42) + rnd(i, 43) - 1.0) * spread * 1.5
+        s.fill(visual.Path.ellipse(x, y, 4.0 + d * 24.0 * rnd(i, 44), 0.7 + d * 1.7), .Solid(c(if i % 3 == 0 { 0xFFF3C4 } else { 0xFFC272 }).faded(0.75)))
+    }
+    for i in 0..260u32 {
+        let d = rnd(i, 46)
+        s.fill(visual.Path.ellipse(rnd(i, 47) * 1000.0, HORIZON + 4.0 + d * 190.0, 8.0 + d * 40.0, 0.6 + d), .Solid(c(if i % 2 == 0 { 0xFFB58A } else { 0x2B2A66 }).faded(0.35)))
+    }
+    for (x, y, k) in [(212.0f32, 676.0f32, 0.8f32), (590.0, 668.0, 0.62), (330.0, 722.0, 1.25), (100.0, 740.0, 1.1), (690.0, 700.0, 0.9)] { ship(mut s, x, y, k) }
+}
+
+priv fn ship(mut s: visual.Scene, x: f32, y: f32, k: f32) {
+    let dark = visual.Paint.of(0x2A1E48)
+    let hull = visual.Path.polygon([visual.Point.at(x - 44.0 * k, y - 9.0 * k), visual.Point.at(x + 48.0 * k, y - 12.0 * k), visual.Point.at(x + 34.0 * k, y + 5.0 * k), visual.Point.at(x - 34.0 * k, y + 5.0 * k)])
+    s.fill(hull, dark)
+    s.fill(visual.Path.rect(visual.Rect.new(x - 28.0 * k, y - 18.0 * k, 22.0 * k, 9.0 * k)), dark)
+    for (dx, tall) in [(-8.0f32, 66.0f32), (18.0, 54.0)] {
+        let m = x + dx * k
+        s.rule(visual.Point.at(m, y - 8.0 * k), visual.Point.at(m, y - tall * k), c(0x2A1E48), 1.8 * k)
+        let sail = visual.Path.new()
+        sail.move_to(m + 1.5 * k, y - tall * k)
+        sail.quad_to(m + 26.0 * k, y - tall * 0.6 * k, m + 19.0 * k, y - 16.0 * k)
+        sail.line_to(m + 1.5 * k, y - 16.0 * k)
+        sail.close()
+        s.fill(sail, .Solid(c(0x7A4468)))
+    }
+    for dx in [-20.0f32, -13.0, 40.0] { s.fill(visual.Path.circle(x + dx * k, y - 13.0 * k, 1.7 * k), visual.Paint.of(0xFFD98A)) }
+    s.fill(visual.Path.ellipse(x, y + 10.0 * k, 38.0 * k, 3.0 * k), .Solid(c(0x2A1E48).faded(0.5)))
+}
+
+/// A tiled roof with upturned eaves, `w` wide between its walls.
+priv fn eaves(x: f32, y: f32, w: f32, h: f32) -> visual.Path {
+    let o = w * 0.17
+    let p = visual.Path.new()
+    p.move_to(x - o, y - h * 0.16)
+    p.quad_to(x + w * 0.16, y - h * 0.2, x + w * 0.26, y - h)
+    p.line_to(x + w * 0.74, y - h)
+    p.quad_to(x + w * 0.84, y - h * 0.2, x + w + o, y - h * 0.16)
+    p.quad_to(x + w * 0.9, y + h * 0.1, x + w * 0.5, y + h * 0.1)
+    p.quad_to(x + w * 0.1, y + h * 0.1, x - o, y - h * 0.16)
+    p.close()
+    p
+}
+
+priv fn city(mut s: visual.Scene) {
+    // Each row: ground line, building width, height, where the shore begins, blur.
+    let rows = [(664.0f32, 26.0f32, 40.0f32, 790.0f32, 0.8f32), (690.0, 38.0, 62.0, 720.0, 0.9), (728.0, 54.0, 84.0, 640.0, 1.1), (784.0, 76.0, 100.0, 520.0, 1.3), (862.0, 108.0, 122.0, 300.0, 1.6), (985.0, 150.0, 165.0, -60.0, 2.0), (1130.0, 205.0, 215.0, -120.0, 2.6)]
+    let row: u32 = 0
+    for (ground, wide, tall, shore, blur) in rows {
+        let k = row.to_f32() / 6.0
+        s.group(visual.Layer { name: "city", bleeds: true, effects: [.Blur { sigma: blur }] }) { mut g =>
+            let x = shore
+            let i = row * 100
+            while x < 1960.0 {
+                let w = wide * (0.7 + 0.7 * rnd(i, 51))
+                let tower = row < 4 && x > 850.0 && rnd(i, 52) < 0.34
+                let h = tall * (0.5 + 0.6 * rnd(i, 53)) * (if tower { 2.1 + 2.0 * rnd(i, 54) } else { 1.0 })
+                house(mut g, x, ground, w, h, k, i, tower)
+                x += w * (1.0 + 0.28 * rnd(i, 55))
+                i += 1
+            }
+            // Air between this row and the next, thinner as the rows come closer.
+            let air = visual.Rect.new(shore - 20.0, ground - tall * 2.4, 2000.0 - shore, tall * 2.6)
+            g.fill_with(visual.Path.rect(air), visual.Paint.across(air, 180.0, visual.stops([c(0xFF8C42).faded(0.0), c(0xD9705A).faded(0.34 * (1.0 - k)), c(0x4A3055).faded(0.50 * (1.0 - k * 0.8))])), .NonZero, .Normal)
+            // Lantern light gathers in the streets.
+            let glow = visual.Rect.new(shore, ground - tall * 0.34, 1980.0 - shore, tall * 0.42)
+            g.fill_with(visual.Path.rect(glow), visual.Paint.across(glow, 180.0, visual.stops([c(0xFF9A4A).faded(0.0), c(0xFFA552).faded(0.62 - 0.2 * k), c(0xFF7A5A).faded(0.0)])), .NonZero, .Screen)
+        }
+        row += 1
+    }
+    s.group(visual.Layer { name: "bokeh", bleeds: true, blend: .Screen }) { mut g =>
+        for i in 0..86u32 {
+            let y = 770.0 + 260.0 * rnd(i, 101)
+            let x = rnd(i, 102) * 1920.0
+            if x < 330.0 && y < 860.0 { continue }
+            let r = 5.0 + (y - 760.0) * 0.045 + 9.0 * rnd(i, 103)
+            let color = if rnd(i, 104) < 0.76 { c(0xFFB35A) } else if rnd(i, 105) < 0.5 { c(0x4FE3E0) } else { c(0xFF6AA8) }
+            // A lens shows a point out of focus as an even disc with a brighter rim.
+            g.fill(visual.Path.regular(x, y, r, 7), .Solid(color.faded(0.20 + 0.2 * rnd(i, 106))))
+            g.stroke(visual.Path.regular(x, y, r, 7), .Solid(color.faded(0.32)), visual.Stroke { width: 1.4, join: .Round })
+        }
+    }
+}
+
+priv fn house(mut g: visual.Scene, x: f32, ground: f32, w: f32, h: f32, k: f32, i: u32, tower: bool) {
+    let wall = c(0x8A5284).mix(c(0x1D1B48), std.f32.min(0.25 + k * 1.0, 1.0)).mix(c(0x3B2A5C), rnd(i, 61) * 0.4)
+    let lit = wall.mix(c(0xFF9D63), 0.42 - 0.18 * k)
+    let body = visual.Rect.new(x, ground - h, w, h + 60.0)
+    g.fill(visual.Path.rect(body), visual.Paint.across(body, 90.0, visual.stops([lit, wall, wall])))
+    let cell = std.f32.clamp(w / 6.0, 4.0, 22.0)
+    let columns = (w / cell).to_u32()
+    let floors = (h / (cell * 1.5)).to_u32()
+    for a in 0..columns {
+        for b in 0..floors {
+            let id = i * 701 + a * 31 + b * 7
+            if rnd(id, 62) > 0.55 { continue }
+            let color = if rnd(id, 63) < 0.84 { c(0xFFC065) } else if rnd(id, 64) < 0.5 { c(0x5DE0E6) } else { c(0xFF6FA8) }
+            g.fill(visual.Path.rect(visual.Rect.new(x + (a.to_f32() + 0.24) * cell, ground - h + (b.to_f32() * 1.5 + 0.7) * cell, cell * 0.54, cell * 0.8)), .Solid(color.faded(0.75 + 0.25 * rnd(id, 65))))
+        }
+    }
+    let tiles = wall.mix(c(0x15224A), 0.55)
+    let edge = visual.Stroke { width: 1.2 + k * 2.2 }
+    if tower {
+        g.fill(visual.Path.rect(visual.Rect.new(x + w * 0.2, ground - h - w * 0.35, w * 0.6, w * 0.36)), .Solid(wall))
+        g.rule(visual.Point.at(x + w * 0.5, ground - h), visual.Point.at(x + w * 0.5, ground - h - w * 1.1), wall, 1.6)
+        g.fill(visual.Path.circle(x + w * 0.5, ground - h - w * 1.1, 2.2), visual.Paint.of(0xFF5A4E))
+    } else {
+        let tiers = if rnd(i, 66) < 0.22 { 3u32 } else { 1 }
+        let y = ground - h
+        let left = x
+        let across = w
+        for t in 0..tiers {
+            let high = across * 0.34
+            if t > 0 {
+                let story = visual.Rect.new(left, y - high * 0.9, across, high)
+                g.fill(visual.Path.rect(story), .Solid(lit))
+                g.fill(visual.Path.rect(story.pad(high * 0.3, across * 0.15, high * 0.25, across * 0.15)), .Solid(c(0xFFB65C).faded(0.85)))
+                y -= high * 0.9
+            }
+            let roof = eaves(left, y, across, high)
+            g.fill(roof, .Solid(tiles))
+            for n in 1..9u32 {
+                let u = n.to_f32() / 9.0
+                g.stroke(visual.Path.line(left + across * (0.26 + 0.48 * u), y - high, left + across * (u * 1.1 - 0.05), y), .Solid(c(0x0E1433).faded(0.35)), visual.Stroke { width: 0.6 + k * 1.6 })
+            }
+            let slope = visual.Path.new()
+            slope.move_to(left - across * 0.17, y - high * 0.16)
+            slope.quad_to(left + across * 0.16, y - high * 0.2, left + across * 0.26, y - high)
+            g.stroke(slope, .Solid(c(0xFFB070).faded(0.55)), edge)
+            g.stroke(visual.Path.line(left + across * 0.24, y - high, left + across * 0.76, y - high), .Solid(c(0xFFC58A).faded(0.75)), edge)
+            y -= high * 0.9
+            left += across * 0.16
+            across *= 0.68
+        }
+        for side in [0.04f32, 0.96] {
+            let r = 1.4 + w * 0.028
+            let ly = ground - h + w * 0.13
+            g.fill_with(visual.Path.circle(x + w * side, ly, r * 3.2), visual.Paint.radial(visual.Point.at(x + w * side, ly), r * 3.2, visual.stops([c(0xFF9A40).faded(0.7), c(0xFF8030).faded(0.0)])), .NonZero, .Screen)
+            g.fill(visual.Path.ellipse(x + w * side, ly, r, r * 1.25), visual.Paint.of(0xFFD488))
+        }
+    }
+    if rnd(i, 67) < 0.3 {
+        let neon = [c(0x3FF0E6), c(0xFF4F9A), c(0xFF7A3C), c(0x9A7BFF)][(rnd(i, 68) * 3.99).to_u64()]
+        let sign = visual.Rect.new(x + w * 0.86, ground - h * 0.86, w * 0.17, h * 0.5)
+        g.fill_with(visual.Path.rounded_rect(sign.inset(-w * 0.1), w * 0.1), .Solid(neon.faded(0.25)), .NonZero, .Screen)
+        g.fill(visual.Path.rounded_rect(sign, 2.0), .Solid(neon.mix(c(0x201A4A), 0.45)))
+        for n in 0..4u32 { g.fill(visual.Path.rect(visual.Rect.new(sign.x + sign.w * 0.24, sign.y + sign.h * (0.1 + 0.22 * n.to_f32()), sign.w * 0.52, sign.h * 0.13)), .Solid(neon.mix(c(0xFFFFFF), 0.5))) }
+    }
+}
+
+/// Shafts of light that fan out from the sun.
+priv fn beams(mut s: visual.Scene, strength: f32) {
+    s.group(visual.Layer { name: "beams", bleeds: true, blend: .Screen, opacity: strength, effects: [.Blur { sigma: 16.0 }] }) { mut g =>
+        let from = visual.Point.at(SUN_X, SUN_Y)
+        for i in 0..15u32 {
+            let turn = -176.0 + i.to_f32() * 13.6 + rnd(i, 71) * 9.0
+            g.fill(visual.Path.wedge(from, 1700.0, 40.0, turn, 2.0 + 5.0 * rnd(i, 72)), visual.Paint.radial(from, 1500.0, visual.stops([c(0xFFE2A0), c(0xFFB066).faded(0.7), c(0xFF9060).faded(0.0)])))
+        }
+    }
+}
+
+priv fn pipe(mut s: visual.Scene, x0: f32, y0: f32, x1: f32, y1: f32, w: f32) {
+    s.stroke(visual.Path.line(x0, y0, x1, y1), visual.Paint.of(0x100D22), visual.Stroke { width: w + 4.0, cap: .Round })
+    s.stroke(visual.Path.line(x0, y0, x1, y1), visual.Paint.of(0x2C2A4C), visual.Stroke { width: w, cap: .Round })
+    let (dx, dy) = if (x1 - x0).abs() > (y1 - y0).abs() { (0.0f32, -w * 0.3) } else { (-w * 0.3, 0.0f32) }
+    s.stroke(visual.Path.line(x0 + dx, y0 + dy, x1 + dx, y1 + dy), visual.Paint.of(0xF0A066), visual.Stroke { width: w * 0.24, cap: .Round })
+}
+
+priv fn rooftop(mut s: visual.Scene) {
+    // Masts and their cables.
+    for (x, top, k) in [(136.0f32, 250.0f32, 1.0f32), (1762.0, 96.0, 1.15), (1662.0, 380.0, 0.8)] {
+        pipe(mut s, x, top, x, 1090.0, 8.0 * k)
+        for i in 0..5u32 {
+            let y = top + 22.0 + i.to_f32() * 27.0 * k
+            let reach = (74.0 - i.to_f32() * 9.0) * k
+            pipe(mut s, x - reach, y, x + reach * 0.8, y, 3.0 * k)
+        }
+        pipe(mut s, x - 30.0 * k, top + 250.0 * k, x + 30.0 * k, top + 250.0 * k, 5.0 * k)
+        s.fill(visual.Path.circle(x, top - 6.0, 5.0), visual.Paint.of(0xFF5548))
+        s.fill_with(visual.Path.circle(x, top - 6.0, 30.0), visual.Paint.radial(visual.Point.at(x, top - 6.0), 30.0, visual.stops([c(0xFF5548).faded(0.7), c(0xFF5548).faded(0.0)])), .NonZero, .Screen)
+    }
+    for (x0, y0, x1, y1, sag) in [(136.0f32, 500.0f32, -20.0f32, 440.0f32, 30.0f32), (1762.0, 384.0, 1940.0, 300.0, 40.0), (1662.0, 580.0, 1762.0, 384.0, 50.0), (1762.0, 400.0, 1940.0, 350.0, 50.0)] {
+        let p = visual.Path.new()
+        p.move_to(x0, y0)
+        p.quad_to((x0 + x1) / 2.0, (y0 + y1) / 2.0 + sag, x1, y1)
+        s.stroke(p, visual.Paint.of(0x1A1530), visual.Stroke { width: 2.4 })
+    }
+    // Railing, then the ledge it stands on.
+    weather(mut s)
+    for i in 0..12u32 { pipe(mut s, 40.0 + i.to_f32() * 158.0, 838.0, 40.0 + i.to_f32() * 158.0, 1030.0, 9.0) }
+    for y in [838.0f32, 902.0, 966.0] { pipe(mut s, -20.0, y, 1940.0, y, if y < 850.0 { 13.0 } else { 7.0 }) }
+    for i in 0..12u32 {
+        let x = 40.0 + i.to_f32() * 158.0
+        for y in [838.0f32, 902.0, 966.0] {
+            s.fill(visual.Path.circle(x, y, 9.5), visual.Paint.of(0x100D22))
+            s.fill(visual.Path.circle(x, y, 7.4), visual.Paint.of(0x4A3E5E))
+            s.fill(visual.Path.circle(x - 2.2, y - 2.0, 2.8), visual.Paint.of(0xFFBE84))
+        }
+        s.fill(visual.Path.polygon([visual.Point.at(x - 17.0, 1023.0), visual.Point.at(x - 7.0, 1004.0), visual.Point.at(x + 7.0, 1004.0), visual.Point.at(x + 17.0, 1023.0)]), visual.Paint.of(0x5A3834))
+    }
+    let ledge = visual.Rect.new(-10.0, 1022.0, 1940.0, 70.0)
+    s.fill(visual.Path.rect(ledge), visual.Paint.across(ledge, 180.0, visual.stops([c(0x6B4A66), c(0x2A2447), c(0x1A1735)])))
+    s.fill(visual.Path.rect(visual.Rect.new(-10.0, 1020.0, 1940.0, 5.0)), visual.Paint.of(0xFFB377))
+    // Air duct and fan box on the right.
+    let box = visual.Rect.new(1612.0, 800.0, 330.0, 300.0)
+    s.fill(visual.Path.rect(box.inset(-3.0)), visual.Paint.of(0x100D22))
+    s.fill(visual.Path.rect(box), visual.Paint.across(box, 90.0, visual.stops([c(0x8A6072), c(0x47426B), c(0x2B2950)])))
+    s.fill(visual.Path.rect(visual.Rect.new(1604.0, 786.0, 350.0, 20.0)), visual.Paint.of(0x4C4670))
+    s.fill(visual.Path.rect(visual.Rect.new(1604.0, 784.0, 350.0, 5.0)), visual.Paint.of(0xFFC08A))
+    s.fill(visual.Path.rect(visual.Rect.new(1612.0, 804.0, 5.0, 300.0)), visual.Paint.of(0xFFA971))
+    let hub = visual.Point.at(1776.0, 948.0)
+    s.fill(visual.Path.circle(hub.x, hub.y, 104.0), visual.Paint.of(0x100D22))
+    for i in 0..6u32 { s.fill(visual.Path.wedge(hub, 94.0, 20.0, i.to_f32() * 60.0 + 12.0, 36.0), visual.Paint.of(0x353159)) }
+    for i in 0..6u32 { s.stroke(visual.Path.circle(hub.x, hub.y, 18.0 + i.to_f32() * 16.5), .Solid(c(0x8F7690)), visual.Stroke { width: 2.6 }) }
+    for i in 0..4u32 {
+        let (sn, cs) = (i.to_f32() * 0.7853982).sin_cos()
+        s.stroke(visual.Path.line(hub.x - cs * 102.0, hub.y - sn * 102.0, hub.x + cs * 102.0, hub.y + sn * 102.0), .Solid(c(0x8F7690)), visual.Stroke { width: 3.0 })
+    }
+    for (x, y) in [(1630.0f32, 822.0f32), (1900.0, 822.0), (1630.0, 1060.0), (1900.0, 1060.0)] { s.fill(visual.Path.circle(x, y, 5.0), visual.Paint.of(0xD99A78)) }
+    let surface = visual.Path.rect(box)
+    aged(mut s, surface, 5)
+    aged(mut s, visual.Path.rect(ledge), 9)
+    // Louvres, a round vent and a conduit box with its cables.
+    for i in 0..5u32 {
+        let y = 818.0 + i.to_f32() * 7.0
+        s.fill(visual.Path.rect(visual.Rect.new(1660.0, y, 200.0, 3.4)), visual.Paint.of(0x15122A))
+        s.fill(visual.Path.rect(visual.Rect.new(1660.0, y + 3.4, 200.0, 1.4)), .Solid(c(0xD99A78).faded(0.6)))
+    }
+    conduit(mut s, 392.0, 912.0, 84.0, 112.0)
+    conduit(mut s, 742.0, 948.0, 60.0, 76.0)
+}
+
+/// Rust runs, chipped paint and stains over a flat surface.
+priv fn aged(mut s: visual.Scene, p: visual.Path, seed: u32) {
+    let r = p.bounds() ?? visual.Rect.new(0.0, 0.0, 1.0, 1.0)
+    s.group(visual.Layer { name: "aged", bleeds: true, clip: .Some(p.clone()) }) { mut g =>
+        g.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Stone, scale: 90.0, seed, contrast: 1.5 }, visual.stops([c(0x120E24).faded(0.65), c(0x3A2A40).faded(0.15), c(0xE0B0A0).faded(0.22)])), .NonZero, .Normal)
+        g.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Grain, seed }, visual.stops([c(0x000000).faded(0.22), c(0xFFD0B0).faded(0.16)])), .NonZero, .Normal)
+        for i in 0..26u32 {
+            let x = r.x + rnd(i, seed * 10 + 401) * r.w
+            let y = r.y + rnd(i, seed * 10 + 402) * r.h * 0.5
+            let run = 14.0 + 80.0 * rnd(i, seed * 10 + 403) * rnd(i, seed * 10 + 404)
+            let w = 1.4 + 4.0 * rnd(i, seed * 10 + 405)
+            let area = visual.Rect.new(x, y, w, run)
+            g.fill(visual.Path.rounded_rect(area, w * 0.5), visual.Paint.across(area, 180.0, visual.stops([c(0xA04A22).faded(0.75), c(0x7A3218).faded(0.4), c(0x5A2814).faded(0.0)])))
+        }
+        for i in 0..(r.w / 300.0).to_u32() { g.stroke(crack(r, i, seed), .Solid(c(0x0C0918).faded(0.7)), visual.Stroke { width: 1.3 }) }
+    }
+}
+
+priv fn conduit(mut s: visual.Scene, x: f32, y: f32, w: f32, h: f32) {
+    for i in 0..3u32 {
+        let from = x + w * (0.25 + 0.25 * i.to_f32())
+        let p = visual.Path.new()
+        p.move_to(from, y + h)
+        p.cubic_to(from, y + h + 26.0, from + 90.0 + 30.0 * i.to_f32(), y + h - 8.0, from + 190.0 + 40.0 * i.to_f32(), y + h + 40.0)
+        s.stroke(p, visual.Paint.of(0x0F0C20), visual.Stroke { width: 6.0, cap: .Round })
+        s.stroke(p, visual.Paint.of(0x6A4A58), visual.Stroke { width: 1.6, cap: .Round })
+    }
+    let box = visual.Rect.new(x, y, w, h)
+    let p = visual.Path.rounded_rect(box, 4.0)
+    s.fill(visual.Path.rounded_rect(box.inset(-2.5), 6.0), visual.Paint.of(0x120E22))
+    s.fill(p, visual.Paint.across(box, 95.0, visual.stops([c(0x9A6E70), c(0x4C4468), c(0x2C2848)])))
+    aged(mut s, p, 13)
+    s.stroke(visual.Path.rounded_rect(box.inset(8.0), 2.0), .Solid(c(0x17122A)), visual.Stroke { width: 1.8 })
+    s.fill(visual.Path.rect(visual.Rect.new(x, y, 3.0, h)), visual.Paint.of(0xFFB06C))
+    s.fill(visual.Path.rect(visual.Rect.new(x, y, w, 2.6)), visual.Paint.of(0xFFC68E))
+    s.fill(visual.Path.circle(x + w - 15.0, y + h * 0.5, 3.4), visual.Paint.of(0xE0A070))
+}
+
+/// Cable rigging, clamps and guy wires that make the masts look used.
+priv fn weather(mut s: visual.Scene) {
+    for (x, top, k) in [(136.0f32, 250.0f32, 1.0f32), (1762.0, 96.0, 1.15), (1662.0, 380.0, 0.8)] {
+        for i in 0..9u32 {
+            let y = top + 190.0 + i.to_f32() * 66.0
+            if y > 1010.0 { continue }
+            s.fill(visual.Path.rounded_rect(visual.Rect.new(x - 8.5 * k, y, 17.0 * k, 7.0 * k), 2.0), visual.Paint.of(0x191430))
+            s.fill(visual.Path.rect(visual.Rect.new(x - 8.5 * k, y, 5.0 * k, 7.0 * k)), visual.Paint.of(0xC07A50))
+        }
+        for (dx, dy) in [(-150.0f32, 640.0f32), (165.0, 660.0)] { s.stroke(visual.Path.line(x, top + 130.0 * k, x + dx * k, top + dy), .Solid(c(0x1A1530).faded(0.75)), visual.Stroke { width: 1.4 }) }
+        let cable = visual.Path.new()
+        cable.move_to(x + 5.0 * k, top + 30.0)
+        for i in 0..8u32 {
+            let y = top + 30.0 + i.to_f32() * 90.0
+            cable.quad_to(x + (16.0 + 8.0 * rnd(i, 411)) * k, y + 45.0, x + 5.0 * k, y + 90.0)
+        }
+        s.stroke(cable, visual.Paint.of(0x120E22), visual.Stroke { width: 2.6 })
+    }
+}
+
+/// Lens flare, embers, dust and the final grade.
+priv fn air(mut s: visual.Scene) {
+    let sun = visual.Point.at(SUN_X, SUN_Y)
+    s.fill_with(visual.Path.circle(sun.x, sun.y, 620.0), visual.Paint.radial(sun, 620.0, visual.stops([c(0xFFD28A).faded(0.5), c(0xFF9455).faded(0.16), c(0xFF7A50).faded(0.0)])), .NonZero, .Screen)
+    s.group(visual.Layer { name: "streak", bleeds: true, blend: .Screen, effects: [.Blur { sigma: 3.0 }] }) { mut g =>
+        g.fill(visual.Path.ellipse(sun.x, sun.y, 760.0, 3.4), visual.Paint.radial(sun, 760.0, visual.stops([c(0xFFE9B8).faded(0.8), c(0xFF9A60).faded(0.0)])))
+        for (t, r, color) in [(0.42f32, 26.0f32, 0xFF9A5Au32), (0.62, 12.0, 0x7FE0D0), (1.45, 44.0, 0xB07AFF), (1.75, 20.0, 0xFFB070), (2.1, 74.0, 0x5A8CFF)] {
+            let p = sun.lerp(visual.Point.at(960.0, 470.0), t)
+            g.fill(visual.Path.circle(p.x, p.y, r), .Solid(c(color).faded(0.13)))
+            g.stroke(visual.Path.circle(p.x, p.y, r), .Solid(c(color).faded(0.16)), visual.Stroke { width: 2.0 })
+        }
+    }
+    s.group(visual.Layer { name: "embers", bleeds: true, effects: [.OuterGlow { sigma: 6.0, color: c(0xFF8A30), strength: 1.6 }] }) { mut g =>
+        for i in 0..74u32 {
+            let r = 1.0 + 3.2 * rnd(i, 81) * rnd(i, 82)
+            let at = visual.Point.at(rnd(i, 83) * 1920.0, 180.0 + rnd(i, 84) * 900.0)
+            g.fill(visual.Path.ellipse(0.0, 0.0, r * 1.7, r).transformed(visual.Transform.turn(-30.0 + 50.0 * rnd(i, 85)).translate(at.x, at.y)), .Solid(c(0xFFD890).faded(0.55 + 0.45 * rnd(i, 86))))
+        }
+    }
+    for i in 0..150u32 { s.fill_with(visual.Path.circle(rnd(i, 91) * 1500.0, 250.0 + rnd(i, 92) * 800.0, 0.8 + 1.6 * rnd(i, 93)), .Solid(c(0xFFE0B0).faded(0.4 * rnd(i, 94))), .NonZero, .Screen) }
+    s.fill_with(visual.Path.rect(s.frame()), visual.Paint.across(s.frame(), 100.0, visual.stops([c(0xFFB060).faded(0.30), c(0x8060B0).faded(0.10), c(0x2040A0).faded(0.30)])), .NonZero, .SoftLight)
+}
+
+priv fn crack(r: visual.Rect, i: u32, seed: u32) -> visual.Path {
+    let at = visual.Point.at(r.x + rnd(i, seed * 10 + 421) * r.w, r.y)
+    let p = visual.Path.new()
+    p.move_to(at.x, at.y)
+    for k in 0..7u32 {
+        at = visual.Point.at(at.x + (rnd(i * 8 + k, seed * 10 + 422) - 0.5) * 16.0, at.y + 3.0 + 9.0 * rnd(i * 8 + k, seed * 10 + 423))
+        p.line_to(at.x, at.y)
+    }
+    p
+}

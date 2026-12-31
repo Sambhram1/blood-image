@@ -1,0 +1,12 @@
+// Path-traced scenes. Each file under src/ has a `main` that writes one picture to out/.
+Package {
+    name: "scenes"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "photon_gpu", source: .Path { path: "../photon_gpu" }, caps: [.Fs, .Stdio, .Scheduler], allow_ffi: true }
+        Dep { name: "photon", source: .Path { path: "../photon" }, caps: [.Fs, .Stdio, .Scheduler] }
+        Dep { name: "visual", source: .Path { path: ".." }, caps: [.Fs, .Stdio] }
+    ]
+}

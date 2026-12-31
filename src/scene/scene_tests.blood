@@ -1,0 +1,85 @@
+namespace visual
+
+priv fn pixel_of(c: Canvas, x: u32, y: u32) -> Color { c.pixel(x, y) ?? Color.transparent() }
+
+priv fn close_color(a: Color, b: Color) -> bool {
+    (a.r - b.r).abs() < 0.01 && (a.g - b.g).abs() < 0.01 && (a.b - b.b).abs() < 0.01 && (a.a - b.a).abs() < 0.01
+}
+
+const BOX: Rect = Rect { x: 20.0, y: 20.0, w: 40.0, h: 40.0 }
+
+test "group opacity applies to the group as a whole" {
+    let s = Scene.new(80, 80, Fonts.new())?
+    s.group(Layer { opacity: 0.5 }) { mut g =>
+        g.fill(Path.rect(BOX), .Solid(Color.rgb(1.0, 0.0, 0.0)))
+        g.fill(Path.rect(BOX), .Solid(Color.rgb(0.0, 0.0, 1.0)))
+    }
+    assert close_color(pixel_of(s.render()?, 40, 40), Color.rgba(0.0, 0.0, 1.0, 0.5))
+}
+
+test "clips and masks cut a group; nested transforms multiply" {
+    let s = Scene.new(80, 80, Fonts.new())?
+    let white = Paint.Solid(Color.rgb(1.0, 1.0, 1.0))
+    let half = Paint.linear(Point.at(20.0, 0.0), Point.at(60.0, 0.0), hex_stops(["#FFFFFF00", "#FFFFFFFF"])?)
+    s.group(Layer { clip: .Some(Path.circle(40.0, 40.0, 20.0)), mask: .Some(half) }) { mut g => g.fill(Path.rect(BOX), white) }
+    let c = s.render()?
+    assert pixel_of(c, 22, 22).a == 0.0
+    assert (pixel_of(c, 40, 40).a - 0.51).abs() < 0.02
+
+    let t = Scene.new(80, 80, Fonts.new())?
+    t.group(Layer { transform: Transform.move_by(10.0, 0.0) }) { mut g =>
+        g.group(Layer { transform: Transform.scale_by(2.0, 2.0) }) { mut h => h.fill(Path.rect(Rect.new(10.0, 10.0, 5.0, 5.0)), white) }
+    }
+    let d = t.render()?
+    assert pixel_of(d, 31, 21).a == 1.0 && pixel_of(d, 39, 29).a == 1.0
+    assert pixel_of(d, 29, 21).a == 0.0 && pixel_of(d, 41, 21).a == 0.0
+}
+
+test "rendering at twice the scale keeps the picture" {
+    let s = Scene.new(40, 40, Fonts.new())?
+    s.fill(Path.circle(20.0, 20.0, 12.0), .Solid(Color.rgb(1.0, 0.0, 0.0)))
+    let big = s.render_with(RenderOptions { scale: 2.0 })?
+    let fine = s.render_with(RenderOptions { supersample: 2 })?
+    assert big.width() == 80 && fine.width() == 40
+    assert pixel_of(big, 40, 40) == pixel_of(fine, 20, 20)
+    assert (pixel_of(fine, 8, 17).a - pixel_of(s.render()?, 8, 17).a).abs() < 0.05
+}
+
+test "a backdrop blur softens only what lies under its shape" {
+    let s = Scene.new(80, 80, Fonts.new())?
+    s.background(.Solid(Color.rgb(0.0, 0.0, 0.0)))
+    s.fill(Path.rect(Rect.new(40.0, 0.0, 40.0, 80.0)), .Solid(Color.rgb(1.0, 1.0, 1.0)))
+    s.backdrop_blur(Path.rect(Rect.new(0.0, 40.0, 80.0, 40.0)), 6.0)
+    let c = s.render()?
+    assert pixel_of(c, 37, 20).r == 0.0
+    assert pixel_of(c, 37, 60).r > 0.2
+}
+
+test "pictures fill their frame without fading at the edge" {
+    let picture = Canvas.new(4, 4)?
+    picture.clear(Color.rgb(0.2, 0.4, 0.6))
+    let s = Scene.new(80, 80, Fonts.new())?
+    s.picture(picture, BOX)
+    let c = s.render()?
+    for x in [20u32, 40, 59] { assert close_color(pixel_of(c, x, 20), Color.rgb(0.2, 0.4, 0.6)) }
+    assert pixel_of(c, 19, 30).a == 0.0
+}
+
+test "inspect reports blank images and stray shapes, and respects bleeds" {
+    let s = Scene.new(50, 50, Fonts.new())?
+    let red = Paint.Solid(Color.rgb(1.0, 0.0, 0.0))
+    s.fill(Path.rect(Rect.new(60.0, 0.0, 10.0, 10.0)), red)
+    s.fill(Path.new(), red)
+    s.group(Layer { bleeds: true }) { mut g => g.fill(Path.rect(Rect.new(-90.0, 0.0, 10.0, 10.0)), red) }
+    let kinds = [i.kind for i in s.inspect(s.render()?)]
+    assert kinds == [IssueKind.OffCanvas, .EmptyShape, .Blank]
+}
+
+test "the same scene renders to the same bytes every time" {
+    let s = Scene.new(80, 60, Fonts.new())?
+    s.background(Paint.textured(Texture { kind: .Marble, scale: 30.0, seed: 3 }, stops([Color.gray(0.1), Color.gray(0.9)])))
+    s.group(Layer { effects: [.Blur { sigma: 4.0 }, .Grain { amount: 0.1 }] }) { mut g => g.fill(Path.circle(40.0, 30.0, 14.0), Paint.of(0xFF5500)) }
+    let first = s.render()?.to_raster(.Rgba16)
+    let again = s.render()?.to_raster(.Rgba16)
+    assert(first.bytes == again.bytes)
+}

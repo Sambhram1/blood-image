@@ -1,0 +1,68 @@
+namespace visual
+
+/// A soft gradient with a transparent corner: what each codec must bring back.
+priv fn sample() -> Canvas fails { Error } {
+    let s = Scene.new(48, 32, Fonts.new())?
+    s.fill(Path.rect(Rect.new(0.0, 0.0, 48.0, 20.0)), Paint.across(s.frame(), 90.0, stops([Color.of(0x2040C0), Color.of(0xE08030)])))
+    s.render()?
+}
+
+priv fn decoded(c: Canvas, name: str) -> image.Image fails { Error } {
+    let bytes = c.encode_for(name)?
+    try { image.decode(bytes, image.Caps { max_pixels: 10_000 })? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.BadPicture { file: name.clone() }
+    }
+}
+
+test "PNG and WebP return exactly the pixels that were drawn, alpha included" {
+    let c = sample()?
+    let want = c.to_raster(.Rgba8)
+    for name in ["a.png", "a.webp"] {
+        let got = decoded(c, name)?
+        assert(got.w == 48 && got.h == 32)
+        // Colour under zero alpha carries no information, so only compare visible pixels.
+        for i in 0..48u64 * 32 {
+            assert(got.pixels[i * 4 + 3] == want.bytes[i * 4 + 3])
+            if want.bytes[i * 4 + 3] > 0 { for n in 0..3u64 { assert(got.pixels[i * 4 + n] == want.bytes[i * 4 + n]) } }
+        }
+    }
+}
+
+test "JPEG flattens transparency to white and stays close" {
+    let c = sample()?
+    let want = c.to_raster(.Rgba8)
+    let got = decoded(c, "a.JPG")?
+    assert(got.w == 48 && got.h == 32)
+    let last = got.pixels.len() - 4
+    assert(got.pixels[last] > 250 && got.pixels[last + 3] == 255)
+    for n in 0..3u64 { assert((got.pixels[10 * 48 * 4 + n].to_i32() - want.bytes[10 * 48 * 4 + n].to_i32()).abs() < 14) }
+}
+
+test "BMP keeps size and colour" {
+    let c = sample()?
+    let got = decoded(c, "a.bmp")?
+    assert(got.w == 48 && got.h == 32 && got.pixels[0] == c.to_raster(.Rgba8).bytes[0])
+}
+
+test "an unknown extension is refused by name" {
+    let c = sample()?
+    let got = try c.encode_for("a.tiff")
+    assert(got is .Err(.UnknownExtension { .. }))
+}
+
+test "SVG holds shapes, gradients and nested groups" {
+    let s = Scene.new(100, 80, Fonts.new())?
+    s.background(Paint.across(s.frame(), 90.0, stops([Color.of(0xFF0000), Color.of(0x0000FF)])))
+    s.group(Layer { opacity: 0.5, clip: .Some(Path.circle(50.0, 40.0, 30.0)) }) { mut g => g.fill(Path.svg("M0 0H10V10Z") ?? Path.new(), Paint.of(0x00FF00)) }
+    let out = s.to_svg()?
+    for part in ["viewBox=\"0 0 100 80\"", "<linearGradient id=\"g1\"", "clip-path=\"url(#c2)\"", "opacity=\"0.5\"", "fill=\"rgb(0,255,0)\"", "</svg>"] {
+        assert(out.contains(part))
+    }
+}
+
+test "SVG refuses what it cannot show and names it" {
+    let s = Scene.new(10, 10, Fonts.new())?
+    s.group(Layer { effects: [.Blur { sigma: 2.0 }] }) { mut g => g.fill(Path.circle(5.0, 5.0, 2.0), Paint.of(0)) }
+    let got = try s.to_svg()
+    assert(got is .Err(.NotInSvg { .. }))
+}

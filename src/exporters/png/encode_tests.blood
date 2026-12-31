@@ -1,0 +1,75 @@
+namespace visual.png
+
+/// Noise over the left half and a ramp over the right, so rows favour different filters.
+priv fn sample(width: u32, height: u32, format: visual.PixelFormat, mut t: std.Tape) -> visual.Raster fails { visual.Error } {
+    let bpp = format.bytes_per_pixel()
+    let bytes: Vec<u8> = []
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            for k in 0..bpp {
+                bytes.push(if x * 2 < width.to_u64() { t.pick(256).to_u8() } else { (x * 9 + y * 5 + k * 40).to_u8() })
+            }
+        }
+    }
+    visual.Raster.new(width, height, format, move bytes)?
+}
+
+/// What an RGBA8 decoder must return for pixel `(x, y)`; 16-bit samples keep their high byte.
+priv fn expected_rgba(r: visual.Raster, x: u64, y: u32) -> [u8; 4] {
+    let format = r.format()
+    let step = (format.bits() / 8).to_u64()
+    let at = x * format.bytes_per_pixel()
+    let row = r.row(y)
+    let last = (format.channels() - 1) * step
+    let alpha: u8 = if format.has_alpha() { row[at + last] } else { 255 }
+    if format.is_gray() { [row[at], row[at], row[at], alpha] } else { [row[at], row[at + step], row[at + 2 * step], alpha] }
+}
+
+priv fn assert_decodes(r: visual.Raster, options: Options, tolerance: u8) fails { image.Error } {
+    let back = image.decode(encode_with(r, options), image.Caps {})?
+    assert back.w == r.width() && back.h == r.height()
+    let i: u64 = 0
+    let worst: u8 = 0
+    for y in 0..r.height() {
+        for x in 0..r.width().to_u64() {
+            let want = expected_rgba(r, x, y)
+            for k in 0..4u64 {
+                let got = back.pixels[i]
+                worst = std.num.max(worst, if got > want[k] { got - want[k] } else { want[k] - got })
+                i += 1
+            }
+        }
+    }
+    assert worst <= tolerance
+}
+
+test "an independent decoder reads every 8-bit format exactly" (seed: u64, mut t: std.Tape) {
+    let width = t.pick(20).to_u32() + 1
+    let height = t.pick(8).to_u32() + 1
+    for format in [visual.PixelFormat.Gray8, .GrayAlpha8, .Rgb8, .Rgba8] {
+        assert_decodes(sample(width, height, format, mut t)?, Options {}, 0)?
+    }
+}
+
+test "an independent decoder reads every 16-bit format" (seed: u64, mut t: std.Tape) {
+    for format in [visual.PixelFormat.Gray16, .GrayAlpha16, .Rgb16, .Rgba16] {
+        // Decoders may round 16 bits to 8 rather than truncate.
+        assert_decodes(sample(9, 4, format, mut t)?, Options {}, 1)?
+    }
+}
+
+test "every filter and compression level is lossless" (seed: u64, mut t: std.Tape) {
+    let r = sample(13, 6, .Rgba8, mut t)?
+    for filter in [Filter.None, .Sub, .Up, .Average, .Paeth, .Adaptive] {
+        for level in [0u8, 1, 6, 9] { assert_decodes(r, Options { level, filter }, 0)? }
+    }
+}
+
+test "the file starts with the signature and IHDR, and ends with IEND" {
+    let r = visual.Raster.new(3, 2, .Rgb16, Vec.filled(36, 7))?
+    let file = encode(r)
+    assert file.view_of()[0..8].eq(b"\x89PNG\r\n\x1a\n")
+    assert file.view_of()[8..29].eq(b"\x00\x00\x00\x0DIHDR\x00\x00\x00\x03\x00\x00\x00\x02\x10\x02\x00\x00\x00")
+    // The CRC of an empty IEND chunk is a published constant.
+    assert file.view_of()[file.len() - 12..].eq(b"\x00\x00\x00\x00IEND\xAE\x42\x60\x82")
+}

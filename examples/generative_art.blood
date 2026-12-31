@@ -1,0 +1,40 @@
+namespace examples.generative_art
+
+/// Flow field: 2,600 strands follow one noise field; colour follows position.
+pub fn draw() -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1200, 1200, visual.Fonts.new())?
+    s.background(.Solid(visual.Color.of(0x0C1021)))
+    let field = visual.Texture { kind: .Fbm, scale: 640.0, seed: 77 }
+    let jitter = visual.Texture { kind: .Grain, seed: 5 }
+    let palette = [visual.Color.of(0xF9C80E), visual.Color.of(0xF86624), visual.Color.of(0xEA3546), visual.Color.of(0x9B4DCA), visual.Color.of(0x43BCCD)]
+    let strands = [visual.Path.new() for _ in 0..palette.len()]
+    for i in 0..2600u32 {
+        let k = i.to_f32()
+        let x = jitter.value(k + 0.5, 0.5, 1.0) * 1700.0 - 250.0
+        let y = jitter.value(k + 0.5, 9.5, 1.0) * 1700.0 - 250.0
+        let slot = std.f32.clamp((x + y * 0.5) / 1800.0 * 5.0 + jitter.value(k + 0.5, 20.5, 1.0) * 1.6 - 0.8, 0.0, 4.0).to_u64()
+        let points: Vec<visual.Point> = []
+        for _ in 0..46u32 {
+            points.push(visual.Point.at(x, y))
+            let turn = field.value(x, y, 1.0) * 6.2831855 * 1.7
+            let (dy, dx) = turn.sin_cos()
+            x += dx * 7.0
+            y += dy * 7.0
+        }
+        strands[slot].append(visual.Path.spline(points).stroked(visual.Stroke { width: 1.0 + jitter.value(k + 0.5, 31.5, 1.0) * 2.4, cap: .Round }))
+    }
+    let disc = visual.Path.circle(600.0, 600.0, 470.0)
+    s.group(visual.Layer { name: "glow", opacity: 0.55, bleeds: true, blend: .Screen, effects: [.Blur { sigma: 22.0 }], clip: .Some(disc.clone()) }) { mut g =>
+        for i in 0..palette.len() { g.fill(strands[i], .Solid(palette[i])) }
+    }
+    s.group(visual.Layer { name: "strands", bleeds: true, clip: .Some(disc.clone()) }) { mut g =>
+        for i in 0..palette.len() { g.fill(strands[i], .Solid(palette[i].faded(0.86))) }
+    }
+    s.stroke(visual.Path.circle(600.0, 600.0, 486.0), .Solid(visual.Color.of(0xF4EBD9).faded(0.5)), visual.Stroke { width: 1.5 })
+    s.film_grain(0.06, 9)
+    s
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw()?, "out/generative_art.png")?
+}

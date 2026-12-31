@@ -1,0 +1,42 @@
+namespace scenes
+
+/// Prints problems, renders, removes grain and writes `out/NAME.png`, plus `out/NAME_raw.png`
+/// without denoising and the raw light as `out/NAME.exr`.
+/// It uses the graphics card, or all processor cores where there is none.
+/// Arguments: `[samples] [scale] [tolerance]`, for example `16 0.5` for a quick look at half size.
+/// The environment variable `PHOTON=cpu` keeps the work on the processor.
+pub fn shoot(w: photon.World, name: str, width: u32, height: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, photon_gpu.Library, photon_gpu.Cl } fails { visual.Error, std.sys.IoError } {
+    let samples = number(0, 256.0).to_u32()
+    let scale = number(1, 1.0)
+    let t0 = std.perf.now_ns()
+    for i in w.inspect() { std.sys.Stdio.eprintln("issue: ${i.kind} in ${i.subject}: ${i.detail}") }
+    let t1 = std.perf.now_ns()
+    let film = render(w, photon.RenderOptions { width: (width.to_f32() * scale).to_u32(), height: (height.to_f32() * scale).to_u32(), samples, tolerance: number(2, 0.0) })
+    let t2 = std.perf.now_ns()
+    let clean = film.denoised(0.65)
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("$name: ${film.width}x${film.height}, ${film.mean_samples()} of $samples samples, ${w.size()} shapes; inspect ${(t1 - t0) / 1_000_000} ms, render ${(t2 - t1) / 1_000_000} ms, denoise ${(t3 - t2) / 1_000_000} ms")
+    film.develop(.Film)?.save("out/${name}_raw.png")?
+    clean.develop(.Film)?.save("out/${name}.png")?
+    film.save_exr("out/${name}.exr")?
+}
+
+priv fn render(w: photon.World, options: photon.RenderOptions) -> photon.Film needs { std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, photon_gpu.Library, photon_gpu.Cl } {
+    if (std.sys.Env.var("PHOTON") ?? "") == "cpu" { return w.render(options) }
+    try {
+        let shot = photon_gpu.render(w, options)?
+        std.sys.Stdio.eprintln("${shot.device}: set up in ${shot.setup_ms} ms, traced in ${shot.render_ms} ms")
+        shot.film
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("using the processor: $e")
+            w.render(options)
+        }
+    }
+}
+
+/// Argument `i` of the command line as a number.
+pub fn number(i: u64, otherwise: f32) -> f32 needs { std.sys.Env } {
+    let args = std.os.args()
+    if i < args.len() { (std.num.parse_f64(args[i]) ?? otherwise.to_f64()).to_f32() } else { otherwise }
+}

@@ -1,0 +1,866 @@
+namespace photon_gpu
+
+/// The path tracer of `photon/src/trace.blood`, `scatter.blood` and `bvh.blood` for the graphics card.
+/// It draws the same random numbers in the same order, so both give nearly the same picture from the
+/// same few samples; `agree_tests.blood` checks that. Change the two together.
+///
+/// Every turn of the main loop follows one ray, whatever it is for (view, shadow, or below skin).
+/// This keeps the card's lanes busy with the same work.
+priv const KERNEL: str = r#"
+typedef struct {
+    float at[3], right[3], up[3], ahead[3];
+    float half_w, half_h, radius, focus;
+    float zenith[3], horizon[3], ground[3], sun[3], sun_strength[3];
+    float sun_tan, sun_sin;
+    float haze[3];
+    float haze_half, clamp_at, tolerance;
+    uint width, height, samples, bounces, seed_lo, seed_hi, triangles, solids, panels, has_sun, has_haze, shapes;
+} Settings;
+
+typedef struct {
+    uint kind, seed;
+    float scale, a[3], b[3], c[3], d[3];
+    float metallic, roughness, smudges, ior, transmission, absorb[3], coat, thin, glow[3], flesh[3], bump, bump_scale;
+} Material;
+
+typedef struct { float corner[3], u[3], v[3], n[3], glow[3], area; } Panel;
+
+typedef struct {
+    __constant Settings *set;
+    __global const float *bounds;
+    __global const uint *children;
+    __global const uint *order;
+    __global const float *shapes;
+    __global const float *shades;
+    __global const uint *balls;
+    __global const float *hairs;
+    __global const Material *materials;
+    __global const Panel *panels;
+    __global const uint *pictures;
+    __global const float4 *texels;
+    __global const float2 *kept;
+} World;
+
+#define NOTHING 0xFFFFFFFFu
+#define LEAF 0x80000000u
+#define DEEP 112
+#define PI 3.14159265358979f
+#define TAU 6.28318530717959f
+#define INV_PI 0.318309886183791f
+#define V3(p) ((float3)((p)[0], (p)[1], (p)[2]))
+#define WHITE ((float3)(1.0f, 1.0f, 1.0f))
+#define BLACK ((float3)(0.0f, 0.0f, 0.0f))
+
+float luma(float3 v) { return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z; }
+float most(float3 v) { return fmax(v.x, fmax(v.y, v.z)); }
+float3 unit(float3 v) { float n = sqrt(dot(v, v)); return n > 0.0f ? v * (1.0f / n) : v; }
+
+float next(ulong *r) {
+    *r += 0x9E3779B97F4A7C15UL;
+    ulong z = *r;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+    return (float)(uint)((z ^ (z >> 31)) >> 40) / 16777216.0f;
+}
+
+ulong seeded(ulong pixel, ulong sample, ulong seed) {
+    ulong h = pixel * 0x9E3779B97F4A7C15UL + sample * 0xD1B54A32D192ED03UL + seed * 0x8CB92BA72F3D8DD7UL + 1UL;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
+    return h ^ (h >> 27);
+}
+
+void frame_of(float3 n, float3 *x, float3 *y) {
+    float s = n.z >= 0.0f ? 1.0f : -1.0f;
+    float a = -1.0f / (s + n.z);
+    float b = n.x * n.y * a;
+    *x = (float3)(1.0f + s * n.x * n.x * a, s * b, -s * n.x);
+    *y = (float3)(b, s + n.y * n.y * a, -n.y);
+}
+
+float2 disk(float a, float b) {
+    float x = a * 2.0f - 1.0f, y = b * 2.0f - 1.0f;
+    if (x == 0.0f && y == 0.0f) return (float2)(0.0f, 0.0f);
+    bool wide = fabs(x) > fabs(y);
+    float r = wide ? x : y;
+    float turn = wide ? PI / 4.0f * (y / x) : PI / 2.0f - PI / 4.0f * (x / y);
+    return (float2)(r * cos(turn), r * sin(turn));
+}
+
+// ---- Noise: Perlin's, as in Blood's `noise` package.
+
+uint mix_bits(uint h) {
+    uint s = h * 747796405u + 2891336453u;
+    uint m = ((s >> ((s >> 28) + 4u)) ^ s) * 277803737u;
+    return (m >> 22) ^ m;
+}
+
+float3 slope_at(uint h) {
+    uint kind = (h >> 2) % 3u;
+    float a = (h & 1u) ? -0.70710678f : 0.70710678f, b = (h & 2u) ? -0.70710678f : 0.70710678f;
+    return kind == 0u ? (float3)(a, b, 0.0f) : kind == 1u ? (float3)(a, 0.0f, b) : (float3)(0.0f, a, b);
+}
+
+// Value in w, slope in xyz.
+float4 perlin(uint seed, float3 p) {
+    float3 c = floor(p), f = p - c;
+    uint base = (uint)(int)c.x * 0x9e3779b1u + (uint)(int)c.y * 0x85ebca77u + (uint)(int)c.z * 0xc2b2ae3du;
+    float3 fade = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float3 s = f * (1.0f - f), rise = 30.0f * s * s;
+    float4 g[8];
+    for (uint i = 0; i < 8; i++) {
+        float3 corner = (float3)((float)(i & 1u), (float)((i >> 1) & 1u), (float)(i >> 2));
+        float3 q = slope_at(mix_bits(seed ^ (base + (i & 1u) * 0x9e3779b1u + ((i >> 1) & 1u) * 0x85ebca77u + (i >> 2) * 0xc2b2ae3du)));
+        g[i] = (float4)(q, dot(q, f - corner));
+    }
+    float4 r[4], h[2];
+    for (uint i = 0; i < 4; i++) { float d = g[2 * i + 1].w - g[2 * i].w; r[i] = mix(g[2 * i], g[2 * i + 1], fade.x); r[i].x += rise.x * d; }
+    for (uint i = 0; i < 2; i++) { float d = r[2 * i + 1].w - r[2 * i].w; h[i] = mix(r[2 * i], r[2 * i + 1], fade.y); h[i].y += rise.y * d; }
+    float d = h[1].w - h[0].w;
+    float4 v = mix(h[0], h[1], fade.z);
+    v.z += rise.z * d;
+    return v * 1.15470054f;
+}
+
+float4 fractal(uint seed, float3 p, uint octaves) {
+    float freq = 1.0f, amp = 1.0f, total = 0.0f;
+    float4 sum = (float4)(0.0f);
+    for (uint i = 0; i < octaves; i++) {
+        float4 s = perlin(seed, p * freq);
+        sum += (float4)(s.xyz * (amp * freq), s.w * amp);
+        total += amp;
+        freq *= 2.0f;
+        amp *= 0.5f;
+    }
+    return sum / total;
+}
+
+float3 picture(World w, uint i, float u, float v, float3 around) {
+    uint wide = w.pictures[i * 3], high = w.pictures[i * 3 + 1], first = w.pictures[i * 3 + 2];
+    float x = clamp(u * (float)wide - 0.5f, 0.0f, (float)(wide - 1)), y = clamp(v * (float)high - 0.5f, 0.0f, (float)(high - 1));
+    uint x0 = (uint)x, y0 = (uint)y, x1 = min(x0 + 1, wide - 1), y1 = min(y0 + 1, high - 1);
+    float fx = x - (float)x0, fy = y - (float)y0;
+    float4 t = mix(mix(w.texels[first + y0 * wide + x0], w.texels[first + y0 * wide + x1], fx), mix(w.texels[first + y1 * wide + x0], w.texels[first + y1 * wide + x1], fx), fy);
+    return t.xyz + around * (1.0f - t.w);
+}
+
+float3 surface_color(World w, __global const Material *m, float3 p) {
+    float3 a = V3(m->a), b = V3(m->b);
+    if (m->kind == 0) return a;
+    if (m->kind == 1) {
+        float3 q = floor(p / m->scale + 1e-3f);
+        float n = q.x + q.y + q.z;
+        return floor(n * 0.5f) * 2.0f == n ? a : b;
+    }
+    if (m->kind == 5) {
+        float3 q = p - a, down = V3(m->c), around = V3(m->d);
+        float u = dot(q, b) / dot(b, b), v = dot(q, down) / dot(down, down);
+        return (u < 0.0f || v < 0.0f || u >= 1.0f || v >= 1.0f) ? around : picture(w, m->seed, u, v, around);
+    }
+    float3 q = p / m->scale;
+    if (m->kind == 2) return mix(a, b, clamp(fractal(m->seed, q, 6).w * 0.9f + 0.5f, 0.0f, 1.0f));
+    if (m->kind == 3) {
+        float warp = fractal(m->seed, q, 6).w;
+        float v = fractal(m->seed, (float3)(q.x * 0.8f + warp * 1.6f, q.y * 0.8f + warp, q.z * 1.6f + warp * 0.7f), 5).w;
+        float thin = fmax(1.0f - fabs(v) * 9.0f, 0.0f), cloud = clamp(warp * 0.5f + 0.25f, 0.0f, 0.6f);
+        return mix(a, b, clamp(thin * thin * 0.85f + cloud * 0.35f, 0.0f, 1.0f));
+    }
+    float sway = fractal(m->seed, (float3)(q.x * 0.6f, q.y * 0.12f, q.z * 0.6f), 3).w;
+    float ring = sqrt(q.x * q.x + q.z * q.z) * 4.0f + sway * 2.2f, t = ring - floor(ring);
+    return mix(a, b, clamp(t * t * t + perlin(m->seed, (float3)(q.x * 40.0f, q.y * 1.6f, q.z * 40.0f)).w * 0.22f, 0.0f, 1.0f));
+}
+
+// ---- The tree.
+
+typedef struct { float t; uint slot; float u, v; } Hit;
+
+float safe_inverse(float v) { return fabs(v) < 1e-12f ? (v < 0.0f ? -1e12f : 1e12f) : 1.0f / v; }
+
+void meet(World w, uint slot, float3 o, float3 d, bool solid, Hit *best) {
+    uint prim = w.order[slot];
+    __global const float *s = w.shapes + slot * 9;
+    float3 a = vload3(0, s), e1 = vload3(1, s);
+    if (prim >= w.set->solids) {
+        if (solid) return;
+        float3 f = o - a;
+        float along = dot(d, e1), start = dot(d, f), bend = dot(e1, e1) - along * along;
+        float k = bend > 1e-14f ? clamp((dot(e1, f) - along * start) / bend, 0.0f, 1.0f) : 0.0f;
+        float dist = k * along - start;
+        if (dist <= 0.0f || dist >= best->t) return;
+        float3 gap = f + d * dist - e1 * k;
+        float r = s[6] + (s[7] - s[6]) * k;
+        if (dot(gap, gap) < r * r) { best->t = dist; best->slot = slot; best->u = k; best->v = 0.0f; }
+    } else if (prim < w.set->triangles) {
+        float3 e2 = vload3(2, s), p = cross(d, e2);
+        float det = dot(e1, p);
+        if (det == 0.0f) return;
+        float k = 1.0f / det;
+        float3 q = o - a;
+        float u = dot(q, p) * k;
+        if (u < 0.0f || u > 1.0f) return;
+        float3 c = cross(q, e1);
+        float v = dot(d, c) * k;
+        if (v < 0.0f || u + v > 1.0f) return;
+        float dist = dot(e2, c) * k;
+        if (dist > 0.0f && dist < best->t) { best->t = dist; best->slot = slot; best->u = u; best->v = v; }
+    } else {
+        float3 f = o - a;
+        float b = -dot(f, d);
+        float3 off = f + d * b;
+        float left = s[3] * s[3] - dot(off, off);
+        if (left < 0.0f) return;
+        float q = b + (b >= 0.0f ? sqrt(left) : -sqrt(left)), c = dot(f, f) - s[3] * s[3];
+        float t0 = fmin(q, c / q), t1 = fmax(q, c / q), dist = t0 > 0.0f ? t0 : t1;
+        if (dist > 0.0f && dist < best->t) { best->t = dist; best->slot = slot; best->u = 0.0f; best->v = 0.0f; }
+    }
+}
+
+Hit search(World w, float3 o, float3 d, float far, bool any, bool solid, uint *trouble) {
+    Hit best = { far, NOTHING, 0.0f, 0.0f };
+    if (w.set->shapes == 0) return best;
+    float ix = safe_inverse(d.x), iy = safe_inverse(d.y), iz = safe_inverse(d.z);
+    uint sx = ix < 0.0f ? 8 : 0, sy = iy < 0.0f ? 8 : 0, sz = iz < 0.0f ? 8 : 0;
+    uint stack[DEEP];
+    float reach[DEEP];
+    uint depth = 0, at = 0;
+    while (true) {
+        if ((at & LEAF) == 0) {
+            __global const float *b = w.bounds + at * 48;
+            float8 enter = fmax(fmax((vload8(0, b + sx) - o.x) * ix, (vload8(0, b + 16 + sy) - o.y) * iy), fmax((vload8(0, b + 32 + sz) - o.z) * iz, 0.0f));
+            float8 leave = fmin(fmin((vload8(0, b + 8 - sx) - o.x) * ix, (vload8(0, b + 24 - sy) - o.y) * iy), fmin((vload8(0, b + 40 - sz) - o.z) * iz, best.t)) * 1.0000004f;
+            float from[8];
+            float till[8];
+            vstore8(enter, 0, from);
+            vstore8(leave, 0, till);
+            float nearest = INFINITY;
+            uint follow = NOTHING;
+            __global const uint *c = w.children + at * 8;
+            for (uint k = 0; k < 8; k++) {
+                if (!(from[k] <= till[k])) continue;
+                uint child = c[k];
+                if (follow == NOTHING) { follow = child; nearest = from[k]; continue; }
+                if (depth >= DEEP) { *trouble = 1; continue; }
+                if (from[k] < nearest) { stack[depth] = follow; reach[depth++] = nearest; follow = child; nearest = from[k]; }
+                else { stack[depth] = child; reach[depth++] = from[k]; }
+            }
+            if (follow != NOTHING) { at = follow; continue; }
+        } else {
+            uint first = at & 0x07FFFFFFu, count = (at >> 27) & 15u;
+            for (uint i = first; i < first + count; i++) meet(w, i, o, d, solid, &best);
+            if (any && best.slot != NOTHING) return best;
+        }
+        while (true) {
+            if (depth == 0) return best;
+            depth--;
+            if (reach[depth] <= best.t) break;
+        }
+        at = stack[depth];
+    }
+}
+
+// ---- Surfaces and hair.
+
+typedef struct { float3 p, n, flat; uint material, panel; float fiber, across; bool front, thin; } Spot;
+
+void hair_frame(float3 along, float3 d, float3 *y, float3 *z) {
+    float3 side = cross(along, d);
+    if (length(side) < 1e-5f) { frame_of(along, y, z); return; }
+    *z = -unit(side);
+    *y = cross(*z, along);
+}
+
+Spot spot_at(World w, Hit h, float3 o, float3 d) {
+    Spot s;
+    uint prim = w.order[h.slot];
+    __global const float *q = w.shapes + h.slot * 9;
+    float3 a = vload3(0, q), e1 = vload3(1, q);
+    s.p = o + d * h.t;
+    s.panel = NOTHING;
+    s.fiber = 0.0f;
+    s.across = 0.0f;
+    if (prim >= w.set->solids) {
+        s.n = unit(e1);
+        s.flat = BLACK;
+        s.fiber = q[6] + (q[7] - q[6]) * h.u;
+        float3 y, z;
+        hair_frame(s.n, d, &y, &z);
+        s.across = -dot(s.p - (a + e1 * h.u), z) / s.fiber;
+        s.front = true;
+        s.thin = false;
+        s.material = 0;
+        return s;
+    }
+    float3 out;
+    if (prim < w.set->triangles) {
+        float3 e2 = vload3(2, q);
+        __global const float *t = w.shades + prim * 11;
+        s.p = a + e1 * h.u + e2 * h.v;
+        out = unit(cross(e1, e2));
+        s.n = unit(vload3(0, t) * (1.0f - h.u - h.v) + vload3(1, t) * h.u + vload3(2, t) * h.v);
+        s.material = as_uint(t[9]);
+        s.panel = as_uint(t[10]);
+    } else {
+        out = unit(s.p - a);
+        s.p = a + out * q[3];
+        s.n = out;
+        s.material = w.balls[prim - w.set->triangles];
+    }
+    s.front = dot(d, out) < 0.0f;
+    s.flat = s.front ? out : -out;
+    if (!s.front) s.n = -s.n;
+    if (dot(s.n, d) >= 0.0f) s.n = s.flat;
+    s.thin = w.materials[s.material].thin > 0.0f;
+    return s;
+}
+
+float3 lifted(float3 p, float3 n, float3 d) {
+    float size = fmax(fmax(fabs(p.x), fabs(p.y)), fmax(fabs(p.z), 1.0f));
+    return p + n * (dot(d, n) >= 0.0f ? size * 2e-5f : size * -2e-5f);
+}
+
+float3 leave(const Spot *s, float3 to) { return s->fiber > 0.0f ? s->p + to * (s->fiber * 2.5f) : lifted(s->p, s->flat, to); }
+bool open_to(const Spot *s, float3 to) { return s->fiber > 0.0f || s->thin || dot(to, s->flat) > 0.0f; }
+
+typedef struct {
+    float3 n, x, y, out, body, shine, tint, boost;
+    float thin, alpha, coat, glass, ior, pick_shine, pick_coat;
+    bool fiber;
+    // One hair: see `Strand`.
+    float sin_out, cos_out, width;
+    float turn[4], pick[4];
+    float3 share[4];
+} Finish;
+
+float fresnel1(float f0, float facing) {
+    if (f0 <= 0.0f) return 0.0f;
+    float k = clamp(1.0f - facing, 0.0f, 1.0f), k2 = k * k;
+    return f0 + (1.0f - f0) * k2 * k2 * k;
+}
+
+float3 fresnel(float3 f0, float facing) {
+    if (f0.x + f0.y + f0.z <= 0.0f) return BLACK;
+    float k = clamp(1.0f - facing, 0.0f, 1.0f), k2 = k * k;
+    return mix(f0, WHITE, k2 * k2 * k);
+}
+
+float fresnel_glass(float facing, float eta) {
+    float s2 = eta * eta * (1.0f - facing * facing);
+    if (s2 >= 1.0f) return 1.0f;
+    float inner = sqrt(1.0f - s2);
+    float a = (eta * facing - inner) / (eta * facing + inner), b = (facing - eta * inner) / (facing + eta * inner);
+    return (a * a + b * b) * 0.5f;
+}
+
+float unmasked(float c, float alpha) { float a2 = alpha * alpha; return 2.0f * c / (c + sqrt(a2 + (1.0f - a2) * c * c)); }
+
+float3 facet(float3 v, float alpha, float r1, float r2) {
+    float3 h = unit((float3)(alpha * v.x, alpha * v.y, v.z));
+    float flat = h.x * h.x + h.y * h.y;
+    float3 a = flat > 0.0f ? (float3)(-h.y, h.x, 0.0f) * (1.0f / sqrt(flat)) : (float3)(1.0f, 0.0f, 0.0f);
+    float3 b = cross(h, a);
+    float r = sqrt(r1), k = 0.5f * (1.0f + h.z), t1 = r * cos(TAU * r2);
+    float t2 = (1.0f - k) * sqrt(fmax(1.0f - t1 * t1, 0.0f)) + k * r * sin(TAU * r2);
+    float3 q = a * t1 + b * t2 + h * sqrt(fmax(1.0f - t1 * t1 - t2 * t2, 0.0f));
+    return unit((float3)(alpha * q.x, alpha * q.y, fmax(q.z, 1e-6f)));
+}
+
+float2 kept_share(World w, float alpha, float facing) {
+    float y = clamp(alpha * 16.0f - 1.0f, 0.0f, 15.0f), x = clamp(facing * 16.0f - 0.5f, 0.0f, 15.0f);
+    uint i = min((uint)x, 14u), j = min((uint)y, 14u);
+    float fx = x - (float)i, fy = y - (float)j;
+    __global const float2 *t = w.kept + j * 16 + i;
+    return t[0] * ((1.0f - fx) * (1.0f - fy)) + t[1] * (fx * (1.0f - fy)) + t[16] * ((1.0f - fx) * fy) + t[17] * (fx * fy);
+}
+
+void finish_at(World w, __global const Material *m, const Spot *s, float3 d, Finish *f) {
+    float3 n = s->n;
+    if (m->bump > 0.0f) {
+        float3 g = fractal(71, s->p / m->bump_scale, 4).xyz;
+        float3 t = unit(s->n - (g - s->n * dot(g, s->n)) * m->bump);
+        if (dot(t, d) < 0.0f) n = t;
+    }
+    frame_of(n, &f->x, &f->y);
+    float3 c = surface_color(w, m, s->p);
+    float rough = m->roughness;
+    if (m->smudges > 0.0f) rough = clamp(rough + m->smudges * fractal(39, s->p * 2.3f, 6).w, 0.0f, 1.0f);
+    float r = (m->ior - 1.0f) / (m->ior + 1.0f);
+    f->n = n;
+    f->out = -d;
+    f->tint = c;
+    f->shine = mix((float3)(r * r, r * r, r * r), c, m->metallic);
+    f->alpha = rough < 0.055f ? 0.0f : rough * rough;
+    f->boost = WHITE;
+    float seen = -dot(d, n);
+    float3 total = fresnel(f->shine, seen);
+    if (f->alpha > 0.0f) {
+        float2 k = kept_share(w, f->alpha, seen);
+        f->boost = WHITE + f->shine * (1.0f / k.x - 1.0f);
+        total = (m->ior <= 1.0f && m->metallic == 0.0f) ? BLACK : (f->shine * (k.x - k.y) + k.y) * f->boost;
+    }
+    f->body = c * (1.0f - m->metallic) * (WHITE - total);
+    f->fiber = false;
+    f->thin = m->thin;
+    f->coat = m->coat;
+    f->glass = m->transmission;
+    f->ior = m->ior;
+    float facing = fmax(dot(f->out, n), 0.0f), bright = luma(fresnel(f->shine, facing)), below = luma(f->body);
+    f->pick_shine = bright <= 0.0f ? 0.0f : below <= 0.0f ? 1.0f : clamp(bright / (bright + below), 0.15f, 0.9f);
+    f->pick_coat = m->coat > 0.0f ? clamp(m->coat * fresnel1(0.04f, facing) * 2.0f, 0.1f, 0.7f) : 0.0f;
+}
+
+void chalk(float3 n, Finish *f) {
+    frame_of(n, &f->x, &f->y);
+    f->n = n; f->out = n; f->body = WHITE; f->shine = BLACK; f->tint = WHITE; f->boost = BLACK;
+    f->thin = 0.0f; f->alpha = 0.0f; f->coat = 0.0f; f->glass = 0.0f; f->ior = 1.0f; f->pick_shine = 0.0f; f->pick_coat = 0.0f;
+    f->fiber = false;
+}
+
+// ---- Hair.
+
+#define HAIR_LONG 0.3f
+#define HAIR_ROUND 0.35f
+#define SCALE_TILT 0.035f
+#define HAIR_IOR 1.55f
+
+float hair_absorb(float c) {
+    float b = HAIR_ROUND, b2 = b * b;
+    float v = log(clamp(c, 0.001f, 0.999f)) / (5.969f - 0.215f * b + 2.532f * b2 - 10.73f * b2 * b + 5.574f * b2 * b2 + 0.245f * b2 * b2 * b);
+    return v * v;
+}
+
+void finish_hair(float3 along, float3 d, float across, float3 color, Finish *f) {
+    f->x = along; f->out = -d; f->tint = color; f->fiber = true;
+    hair_frame(along, d, &f->y, &f->n);
+    float s = clamp(-dot(d, along), -0.9999f, 0.9999f), c = sqrt(1.0f - s * s);
+    float h = clamp(across, -0.9999f, 0.9999f), cos_h = sqrt(1.0f - h * h);
+    float inner = s / HAIR_IOR, bent = sqrt(HAIR_IOR * HAIR_IOR - s * s) / c, sin_t = h / bent;
+    float path = 2.0f * sqrt(1.0f - sin_t * sin_t) / sqrt(1.0f - inner * inner);
+    float3 left = exp((float3)(-hair_absorb(color.x), -hair_absorb(color.y), -hair_absorb(color.z)) * path);
+    float g = fresnel_glass(c * cos_h, 1.0f / HAIR_IOR);
+    f->share[0] = (float3)(g, g, g);
+    f->share[1] = left * ((1.0f - g) * (1.0f - g));
+    f->share[2] = f->share[1] * left * g;
+    f->share[3] = f->share[2] * g * left / (WHITE - left * g);
+    float total = 0.0f;
+    for (uint i = 0; i < 4; i++) total += luma(f->share[i]);
+    for (uint i = 0; i < 4; i++) f->pick[i] = luma(f->share[i]) / total;
+    float a = asin(h), t = asin(sin_t);
+    f->turn[0] = -2.0f * a; f->turn[1] = 2.0f * t - 2.0f * a + PI; f->turn[2] = 4.0f * t - 2.0f * a + TAU; f->turn[3] = 0.0f;
+    f->sin_out = s; f->cos_out = c;
+    f->width = sqrt(PI / 8.0f) * (0.265f * HAIR_ROUND + 1.194f * HAIR_ROUND * HAIR_ROUND);
+}
+
+float long_spread(uint i) {
+    float b = 0.726f * HAIR_LONG + 0.812f * HAIR_LONG * HAIR_LONG;
+    return b * b * (i == 0 ? 1.0f : i == 1 ? 0.25f : 4.0f);
+}
+
+float2 tilted(const Finish *f, uint i) {
+    float k = i == 0 ? 2.0f * SCALE_TILT : i == 1 ? -SCALE_TILT : i == 2 ? -4.0f * SCALE_TILT : 0.0f;
+    float a = sin(k), b = cos(k);
+    return (float2)(f->sin_out * b - f->cos_out * a, fabs(f->cos_out * b + f->sin_out * a));
+}
+
+float log_bessel(float x) {
+    if (x > 12.0f) return x + 0.5f * (-1.8378771f + log(1.0f / x) + 1.0f / (8.0f * x));
+    float sum = 1.0f, term = 1.0f, q = x * x * 0.25f;
+    for (uint i = 1; i < 18; i++) { term *= q / (float)(i * i); sum += term; }
+    return log(sum);
+}
+
+float along_lobe(float sin_in, float cos_in, float sin_out, float cos_out, float v) {
+    float a = cos_in * cos_out / v, b = sin_in * sin_out / v, k = 1.0f / v;
+    if (v <= 0.1f) return exp(log_bessel(a) - b - k + 0.6931472f + log(0.5f / v));
+    return exp(log_bessel(a) - b) * k / (exp(k) - exp(-k));
+}
+
+float around_lobe(float angle, float width) {
+    float x = angle - floor(angle / TAU + 0.5f) * TAU, e = exp(-fabs(x) / width);
+    return e / (width * (1.0f + e) * (1.0f + e)) / (1.0f - 2.0f / (1.0f + exp(PI / width)));
+}
+
+float3 weigh_hair(const Finish *f, float3 to, float *density) {
+    float sin_in = clamp(dot(to, f->x), -1.0f, 1.0f), cos_in = sqrt(fmax(1.0f - sin_in * sin_in, 0.0f));
+    float angle = atan2(dot(to, f->n), dot(to, f->y));
+    float3 sum = BLACK;
+    *density = 0.0f;
+    for (uint i = 0; i < 4; i++) {
+        float2 t = tilted(f, i);
+        float k = along_lobe(sin_in, cos_in, t.x, t.y, long_spread(i)) * (i == 3 ? 1.0f / TAU : around_lobe(angle - f->turn[i], f->width));
+        sum += f->share[i] * k;
+        *density += f->pick[i] * k;
+    }
+    return sum;
+}
+
+// ---- Scattering.
+
+typedef struct { float3 to, weight; float density; bool exact; } Bounce;
+
+bool sample_hair(const Finish *f, ulong *r, Bounce *b) {
+    float pick = next(r);
+    uint i = 0;
+    while (i < 3 && pick >= f->pick[i]) { pick -= f->pick[i]; i++; }
+    float2 t = tilted(f, i);
+    float v = long_spread(i), u = fmax(next(r), 1e-5f);
+    float c = 1.0f + v * log(u + (1.0f - u) * exp(-2.0f / v));
+    float sin_in = clamp(sqrt(fmax(1.0f - c * c, 0.0f)) * cos(TAU * next(r)) * t.y - c * t.x, -1.0f, 1.0f);
+    float cos_in = sqrt(fmax(1.0f - sin_in * sin_in, 0.0f)), q = next(r), angle = TAU * q;
+    if (i < 3) {
+        float low = 1.0f / (1.0f + exp(PI / f->width)), p = clamp(low + q * (1.0f - 2.0f * low), 1e-6f, 0.999999f);
+        angle = f->turn[i] - f->width * log(1.0f / p - 1.0f);
+    }
+    b->to = unit(f->x * sin_in + f->y * (cos_in * cos(angle)) + f->n * (cos_in * sin(angle)));
+    float3 value = weigh_hair(f, b->to, &b->density);
+    b->exact = false;
+    if (!(b->density > 1e-12f)) return false;
+    b->weight = value / b->density;
+    return true;
+}
+
+float3 weigh(const Finish *f, float3 to, float *density) {
+    *density = 0.0f;
+    if (f->fiber) return weigh_hair(f, to, density);
+    float ni = dot(to, f->n), no = dot(f->out, f->n);
+    if (no <= 0.0f) return BLACK;
+    float under = 1.0f - f->coat * fresnel1(0.04f, no), base = 1.0f - f->pick_coat;
+    if (ni <= 0.0f) {
+        float k = -ni * INV_PI * f->thin * (1.0f - f->glass);
+        *density = k * base * (1.0f - f->pick_shine);
+        return f->body * (k * under);
+    }
+    float3 sum = f->body * (ni * INV_PI * under * (1.0f - f->thin));
+    float p = base * (1.0f - f->pick_shine) * ni * INV_PI * (1.0f - f->thin);
+    if (f->alpha > 0.0f && f->pick_shine > 0.0f) {
+        float3 h = unit(f->out + to);
+        float nh = fmin(dot(h, f->n), 1.0f), a2 = f->alpha * f->alpha, k = nh * nh * (a2 - 1.0f) + 1.0f;
+        float spread = a2 / (PI * k * k), g = unmasked(no, f->alpha);
+        sum += fresnel(f->shine, dot(h, to)) * (spread * g * unmasked(ni, f->alpha) / (4.0f * no)) * f->boost * under;
+        p += base * f->pick_shine * g * spread / (4.0f * no);
+    }
+    *density = p * (1.0f - f->glass);
+    return sum * (1.0f - f->glass);
+}
+
+float3 mirrored(float3 v, float3 n) { return n * (2.0f * dot(v, n)) - v; }
+
+bool sample_glass(const Finish *f, bool front, ulong *r, Bounce *b) {
+    float3 h = f->n;
+    if (f->alpha > 0.0f) {
+        float r1 = next(r), r2 = next(r);
+        float3 q = facet((float3)(dot(f->out, f->x), dot(f->out, f->y), dot(f->out, f->n)), f->alpha, r1, r2);
+        h = f->x * q.x + f->y * q.y + f->n * q.z;
+    }
+    float eta = front ? 1.0f / f->ior : f->ior, facing = fmin(dot(f->out, h), 1.0f);
+    if (facing <= 0.0f) return false;
+    float3 tint = WHITE;
+    if (next(r) < fresnel_glass(facing, eta)) {
+        b->to = mirrored(f->out, h);
+        if (dot(b->to, f->n) <= 0.0f) return false;
+    } else {
+        float inner = sqrt(fmax(1.0f - eta * eta * (1.0f - facing * facing), 0.0f));
+        b->to = unit(f->out * -eta + h * (eta * facing - inner));
+        if (dot(b->to, f->n) >= 0.0f) return false;
+        tint = f->tint;
+    }
+    b->weight = tint * (f->alpha > 0.0f ? unmasked(fabs(dot(b->to, f->n)), f->alpha) : 1.0f);
+    b->density = 0.0f;
+    b->exact = true;
+    return true;
+}
+
+bool sample_finish(const Finish *f, bool front, ulong *r, Bounce *b) {
+    if (f->fiber) return sample_hair(f, r, b);
+    float no = dot(f->out, f->n);
+    if (no <= 0.0f) return false;
+    if (f->glass > 0.0f && next(r) < f->glass) return sample_glass(f, front, r, b);
+    float coat = fresnel1(0.04f, no);
+    if (next(r) < f->pick_coat) {
+        b->to = mirrored(f->out, f->n);
+        b->weight = WHITE * (f->coat * coat / f->pick_coat);
+        b->density = 0.0f;
+        b->exact = true;
+        return true;
+    }
+    float r1 = next(r), r2 = next(r);
+    float3 to;
+    if (next(r) < f->pick_shine) {
+        if (f->alpha == 0.0f) {
+            b->to = mirrored(f->out, f->n);
+            b->weight = fresnel(f->shine, no) * ((1.0f - f->coat * coat) / ((1.0f - f->pick_coat) * f->pick_shine));
+            b->density = 0.0f;
+            b->exact = true;
+            return true;
+        }
+        float3 h = facet((float3)(dot(f->out, f->x), dot(f->out, f->y), no), f->alpha, r1, r2);
+        to = mirrored(f->out, f->x * h.x + f->y * h.y + f->n * h.z);
+    } else {
+        float2 q = disk(r1, r2);
+        float side = (f->thin > 0.0f && next(r) < f->thin) ? -1.0f : 1.0f;
+        to = f->x * q.x + f->y * q.y + f->n * (sqrt(fmax(1.0f - q.x * q.x - q.y * q.y, 0.0f)) * side);
+    }
+    float p;
+    float3 v = weigh(f, to, &p);
+    float density = p / (1.0f - f->glass);
+    if (!(density > 0.0f)) return false;
+    b->to = unit(to);
+    b->weight = v / (density * (1.0f - f->glass));
+    b->density = density;
+    b->exact = false;
+    return true;
+}
+
+// ---- Light.
+
+float3 limited(float3 v, uint depth, float cap) {
+    if (!(isfinite(v.x) && isfinite(v.y) && isfinite(v.z))) return BLACK;
+    float l = luma(v);
+    return (depth <= 1 || cap <= 0.0f || l <= cap) ? v : v * (cap / l);
+}
+
+float3 sky_light(__constant Settings *s, float3 d, bool exact) {
+    float k = clamp(d.y, -1.0f, 1.0f);
+    float3 c = k >= 0.0f ? mix(V3(s->horizon), V3(s->zenith), sqrt(k)) : mix(V3(s->horizon), V3(s->ground), fmin(-k * 8.0f, 1.0f));
+    if (exact && s->has_sun) {
+        float edge = s->sun_sin;
+        if (dot(d, V3(s->sun)) > sqrt(1.0f - edge * edge)) c += V3(s->sun_strength) * (1.0f / (PI * edge * edge));
+    }
+    return c;
+}
+
+// The light that one lamp, chosen at random, would send if nothing is in the way of `o, d, far`.
+float3 aimed(World w, const Spot *s, const Finish *f, ulong *r, float3 *o, float3 *d, float *far) {
+    __constant Settings *set = w.set;
+    float count = (float)set->panels + (float)set->has_sun;
+    if (count == 0.0f) return BLACK;
+    uint pick = (uint)fmin(next(r) * count, count - 1.0f + 0.9999f);
+    float r1 = next(r), r2 = next(r), p;
+    if (pick < set->panels) {
+        __global const Panel *q = w.panels + pick;
+        float3 v = V3(q->corner) + V3(q->u) * r1 + V3(q->v) * r2 - s->p;
+        float distance = length(v);
+        *d = v * (1.0f / distance);
+        float facing = -dot(*d, V3(q->n));
+        if (facing <= 0.0f || !open_to(s, *d)) return BLACK;
+        float3 value = weigh(f, *d, &p);
+        *o = leave(s, *d);
+        *far = distance * 0.9995f;
+        return value * V3(q->glow) * (1.0f / (distance * distance / (facing * q->area * count) + p));
+    }
+    float3 axis = V3(set->sun), x, y;
+    frame_of(axis, &x, &y);
+    float2 q = disk(r1, r2) * set->sun_tan;
+    *d = unit(axis + x * q.x + y * q.y);
+    if (!open_to(s, *d)) return BLACK;
+    *o = leave(s, *d);
+    *far = INFINITY;
+    return weigh(f, *d, &p) * V3(set->sun_strength) * count;
+}
+
+float2 under_skin(float tint, float reach) {
+    float a = clamp(tint, 0.0f, 0.9999f), k = 1.9f - a + 3.5f * (a - 0.8f) * (a - 0.8f);
+    return (float2)(1.0f - exp(-5.09406f * a + 2.61188f * a * a - 4.31805f * a * a * a), 1.0f / (fmax(reach, 1e-5f) * k));
+}
+
+enum { VIEW, SHADOW, SKIN };
+
+__kernel void render(__constant Settings *set, __global const float *bounds, __global const uint *children, __global const uint *order,
+    __global const float *shapes, __global const float *shades, __global const uint *balls, __global const float *hairs,
+    __global const Material *materials, __global const Panel *panels, __global const uint *pictures, __global const float4 *texels,
+    __global const float2 *kept, __global float *film, __global uint *troubles, uint first, uint last) {
+    World w = { set, bounds, children, order, shapes, shades, balls, hairs, materials, panels, pictures, texels, kept };
+    uint x = get_global_id(0), y = get_global_id(1), trouble = 0;
+    ulong pixel = (ulong)y * set->width + x, seed = ((ulong)set->seed_hi << 32) | set->seed_lo;
+    __global float *out = film + pixel * 20;
+    if (out[18] != 0.0f) return;
+    ulong jumble = seeded(pixel, 0xFFFFFFFFUL, seed);
+    uint shift[4];
+    for (uint i = 0; i < 4; i++) shift[i] = (uint)(next(&jumble) * 16777216.0f) << 8;
+    float3 sum = V3(out), half_sum = V3(out + 3), albedo = V3(out + 6), albedo_half = V3(out + 9), normal = V3(out + 12);
+    float depth_sum = out[15], squares = out[16];
+
+    uint n = first, depth = 0, mode = VIEW, step = 0;
+    bool fresh = true, exact = true, onward = false;
+    ulong r = 0;
+    float density = 0.0f, far = INFINITY;
+    float3 o, d, light, share, before, gain, next_o, next_d, skin_share, back, dense;
+    while (true) {
+        if (fresh) {
+            if (n >= last) break;
+            fresh = false;
+            r = seeded(pixel, n, seed);
+            float e[4];
+            const uint steps[4] = { 3679390609u, 3152041523u, 2700274805u, 2313257605u };
+            for (uint i = 0; i < 4; i++) e[i] = (float)((shift[i] + n * steps[i]) >> 8) / 16777216.0f;
+            float sx = ((float)x + e[0]) / (float)set->width, sy = ((float)y + e[1]) / (float)set->height;
+            d = V3(set->ahead) + V3(set->right) * ((sx * 2.0f - 1.0f) * set->half_w) + V3(set->up) * ((1.0f - sy * 2.0f) * set->half_h);
+            o = V3(set->at);
+            if (set->radius > 0.0f) {
+                float2 q = disk(e[2], e[3]) * set->radius;
+                float3 from = o + V3(set->right) * q.x + V3(set->up) * q.y;
+                d = o + d * set->focus - from;
+                o = from;
+            }
+            d = unit(d);
+            light = BLACK; share = WHITE; before = albedo;
+            density = 0.0f; exact = true; depth = 0; mode = VIEW; far = INFINITY;
+        }
+        Hit h = search(w, o, d, far, mode == SHADOW, mode == SKIN, &trouble);
+        bool ended = false, lit = false;
+        Spot s;
+        Finish f;
+        if (mode == SHADOW) {
+            if (h.slot == NOTHING) light += gain;
+            if (onward) { o = next_o; d = next_d; far = INFINITY; mode = VIEW; depth++; } else ended = true;
+        } else if (mode == SKIN) {
+            float total = skin_share.x + skin_share.y + skin_share.z;
+            float t = h.slot == NOTHING ? far : h.t;
+            float3 left = exp(dense * -t);
+            if (h.slot != NOTHING) {
+                s = spot_at(w, h, o, d);
+                if (s.front) ended = true;
+                else {
+                    share *= skin_share * left / fmax(dot(left, skin_share) / total, 1e-12f);
+                    s.n = -s.n;
+                    s.flat = -s.flat;
+                    chalk(s.n, &f);
+                    lit = true;
+                }
+            } else {
+                float3 v = left * dense;
+                skin_share *= v * back / fmax(dot(v, skin_share) / total, 1e-12f);
+                if (step > 6) {
+                    float keep = fmin(most(skin_share), 0.99f);
+                    if (next(&r) >= keep) ended = true; else skin_share /= keep;
+                }
+                if (!ended) {
+                    o += d * t;
+                    float up = next(&r) * 2.0f - 1.0f, turn = TAU * next(&r), wide = sqrt(1.0f - up * up);
+                    d = (float3)(wide * cos(turn), wide * sin(turn), up);
+                    if (++step >= 256) ended = true;
+                }
+            }
+        } else {
+            if (depth == 0) {
+                if (set->has_haze) {
+                    float clear = h.slot == NOTHING ? 0.0f : exp2(-h.t / set->haze_half);
+                    light = V3(set->haze) * (1.0f - clear);
+                    share = WHITE * clear;
+                }
+                depth_sum += fmin(h.t, 1e6f);
+            }
+            if (h.slot == NOTHING) {
+                if (depth == 0) albedo += WHITE;
+                light += limited(share * sky_light(set, d, exact), depth, set->clamp_at);
+                ended = true;
+            } else {
+                s = spot_at(w, h, o, d);
+                if (s.fiber > 0.0f) {
+                    if (depth == set->bounces) ended = true;
+                    else {
+                        float3 c = vload3(order[h.slot] - set->solids, hairs);
+                        if (depth == 0) { albedo += c; normal += s.n; }
+                        finish_hair(s.n, d, s.across, c, &f);
+                        lit = true;
+                    }
+                } else {
+                    __global const Material *m = materials + s.material;
+                    if (!s.front && m->transmission > 0.0f) share *= exp(V3(m->absorb) * -h.t);
+                    if (s.panel != NOTHING) {
+                        if (s.front) {
+                            __global const Panel *p = panels + s.panel;
+                            float count = (float)set->panels + (float)set->has_sun;
+                            float other = h.t * h.t / (fmax(-dot(d, V3(p->n)), 1e-6f) * p->area * count);
+                            light += limited(share * V3(p->glow) * (exact ? 1.0f : density / (density + other)), depth, set->clamp_at);
+                        }
+                        ended = true;
+                    } else {
+                        light += limited(share * V3(m->glow), depth, set->clamp_at);
+                        if (depth == set->bounces) ended = true;
+                        else {
+                            finish_at(w, m, &s, d, &f);
+                            if (depth == 0) { albedo += f.tint; normal += f.n; }
+                            lit = true;
+                            float3 flesh = V3(m->flesh);
+                            if (luma(flesh) > 0.0f && s.front) {
+                                float glance = fmax(f.pick_shine, f.pick_coat);
+                                if (next(&r) >= glance) {
+                                    lit = false;
+                                    share *= f.body * ((1.0f - f.coat * fresnel1(0.04f, -dot(d, f.n))) / (1.0f - glance)) / fmax(f.tint, 1e-3f);
+                                    float2 a = under_skin(f.tint.x, flesh.x), b = under_skin(f.tint.y, flesh.y), c = under_skin(f.tint.z, flesh.z);
+                                    back = (float3)(a.x, b.x, c.x);
+                                    dense = (float3)(a.y, b.y, c.y);
+                                    float3 u, v;
+                                    frame_of(s.flat, &u, &v);
+                                    float q1 = next(&r), q2 = next(&r);
+                                    float2 q = disk(q1, q2);
+                                    d = unit(u * q.x + v * q.y - s.flat * sqrt(fmax(1.0f - q.x * q.x - q.y * q.y, 1e-4f)));
+                                    o = lifted(s.p, s.flat, d);
+                                    skin_share = WHITE;
+                                    step = 0;
+                                    mode = SKIN;
+                                } else {
+                                    share /= glance;
+                                    f.body = BLACK;
+                                    f.pick_shine = 1.0f;
+                                    if (f.pick_coat > 0.0f) f.pick_coat = clamp(f.pick_coat, 0.3f, 0.7f);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (lit) {
+            // Aim at a lamp, then choose where the path goes on, in the order the processor does.
+            bool skin = mode == SKIN, hair = s.fiber > 0.0f;
+            bool clear_glass = !skin && !hair && materials[s.material].transmission >= 1.0f;
+            float3 so = o, sd = d, value = BLACK;
+            float reach = 0.0f;
+            if (!clear_glass) value = aimed(w, &s, &f, &r, &so, &sd, &reach);
+            gain = limited(share * value, depth + 1, set->clamp_at);
+            Bounce b;
+            onward = sample_finish(&f, skin ? true : s.front, &r, &b);
+            if (onward && !skin && !hair && materials[s.material].transmission == 0.0f && !open_to(&s, b.to)) onward = false;
+            if (onward) {
+                share *= b.weight;
+                density = b.density;
+                exact = b.exact;
+                if (!skin && depth >= 3) {
+                    float keep = fmin(most(share), 0.97f);
+                    if (next(&r) >= keep) onward = false; else share /= keep;
+                }
+                next_o = leave(&s, b.to);
+                next_d = b.to;
+            }
+            if (luma(value) > 0.0f) { mode = SHADOW; o = so; d = sd; far = reach; }
+            else if (onward) { mode = VIEW; o = next_o; d = next_d; far = INFINITY; depth++; }
+            else ended = true;
+        } else if (mode == SKIN && !ended) {
+            float total = skin_share.x + skin_share.y + skin_share.z, c = next(&r) * total;
+            float k = c < skin_share.x ? dense.x : c < skin_share.x + skin_share.y ? dense.y : dense.z;
+            far = -log(fmax(1.0f - next(&r), 1e-7f)) / k;
+        }
+        if (ended || depth > set->bounces) {
+            sum += light;
+            float l = fmin(luma(light), 4.0f);
+            squares += l * l;
+            if ((n & 1u) == 0) { half_sum += light; albedo_half += albedo - before; }
+            n++;
+            fresh = true;
+        }
+    }
+    vstore3(sum, 0, out);
+    vstore3(half_sum, 1, out);
+    vstore3(albedo, 2, out);
+    vstore3(albedo_half, 3, out);
+    vstore3(normal, 4, out);
+    out[15] = depth_sum;
+    out[16] = squares;
+    out[17] = (float)n;
+    if (set->tolerance > 0.0f && n % 16u == 0 && n >= 32u) {
+        float mean = luma(sum) / (float)n, spread = fmax(squares / (float)n - mean * mean, 0.0f);
+        if (sqrt(spread / (float)n) < set->tolerance * (mean + 0.05f)) out[18] = 1.0f;
+    }
+    if (trouble) atomic_inc(troubles);
+}
+"#

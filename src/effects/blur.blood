@@ -1,0 +1,171 @@
+namespace visual
+
+/// What a filter reads beyond the image edge.
+@derive(Copy)
+priv enum Border { Transparent, Extend }
+
+/// Gaussian blur of interleaved samples, in place. Sigmas are in pixels.
+///
+/// Small sigmas convolve with the true kernel. From 3 pixels up, three extended box passes
+/// match the Gaussian's variance exactly at a cost that does not grow with sigma.
+priv fn gaussian(mut data: Vec<f32>, w: u64, h: u64, channels: u64, sigma: f32, border: Border) {
+    if sigma <= 0.05 { return }
+    if border is .Extend {
+        gaussian_all(mut data, w, h, channels, sigma, border)
+        return
+    }
+    // Beyond this distance from anything visible, both methods below give exactly zero.
+    let reach = (sigma * 3.5).ceil().to_u64() + 6
+    let .Some(area) = occupied(data, w, h, channels, reach) else { return }
+    let (x0, y0, x1, y1) = area
+    let n = (x1 - x0) * channels
+    let part: Vec<f32> = Vec.filled(n * (y1 - y0), 0.0)
+    for y in y0..y1 { for i in 0..n { part[(y - y0) * n + i] = data[(y * w + x0) * channels + i] } }
+    gaussian_all(mut part, x1 - x0, y1 - y0, channels, sigma, border)
+    for y in y0..y1 { for i in 0..n { data[(y * w + x0) * channels + i] = part[(y - y0) * n + i] } }
+}
+
+/// The box around every non-zero sample, grown by `reach` and kept inside the image.
+priv fn occupied(data: [f32], w: u64, h: u64, channels: u64, reach: u64) -> Option<(u64, u64, u64, u64)> {
+    let x0 = w
+    let x1: u64 = 0
+    let y0 = h
+    let y1: u64 = 0
+    for y in 0..h {
+        for i in 0..w * channels {
+            if data[y * w * channels + i] != 0.0 {
+                let x = i / channels
+                if x < x0 { x0 = x }
+                if x >= x1 { x1 = x + 1 }
+                if y < y0 { y0 = y }
+                y1 = y + 1
+            }
+        }
+    }
+    if y1 == 0 { return .None }
+    .Some((x0 - std.num.min(x0, reach), y0 - std.num.min(y0, reach), std.num.min(x1 + reach, w), std.num.min(y1 + reach, h)))
+}
+
+priv fn gaussian_all(mut data: Vec<f32>, w: u64, h: u64, channels: u64, sigma: f32, border: Border) {
+    let scratch: Vec<f32> = Vec.filled(data.len(), 0.0)
+    if sigma < 3.0 {
+        let kernel = gaussian_kernel(sigma)
+        convolve_rows(data, mut scratch, w, h, channels, kernel, border)
+        convolve_columns(scratch, mut data, w, h, channels, kernel, border)
+        return
+    }
+    let v = sigma * sigma / 3.0
+    let r = (((12.0 * v + 1.0).sqrt() - 1.0) / 2.0).floor()
+    let edge = (2.0 * r + 1.0) * (r * (r + 1.0) - 3.0 * v) / (6.0 * (v - (r + 1.0) * (r + 1.0)))
+    let swaps: u64 = 0
+    while swaps < 3 {
+        box_rows(data, mut scratch, w, h, channels, r.to_u64(), edge, border)
+        box_columns(scratch, mut data, w, h, channels, r.to_u64(), edge, border)
+        swaps += 1
+    }
+}
+
+priv fn box_blur(mut data: Vec<f32>, w: u64, h: u64, channels: u64, radius: f32) {
+    if radius <= 0.0 { return }
+    let scratch: Vec<f32> = Vec.filled(data.len(), 0.0)
+    let r = radius.floor()
+    box_rows(data, mut scratch, w, h, channels, r.to_u64(), radius - r, .Transparent)
+    box_columns(scratch, mut data, w, h, channels, r.to_u64(), radius - r, .Transparent)
+}
+
+/// Half of a normalized kernel: index 0 is the centre weight.
+priv fn gaussian_kernel(sigma: f32) -> Vec<f32> {
+    let reach = (sigma * 3.5).ceil().to_u64()
+    let half = [(-(i.to_f32() * i.to_f32()) / (2.0 * sigma * sigma)).exp() for i in 0..reach + 1]
+    let sum = half[0]
+    for i in 1..half.len() { sum += 2.0 * half[i] }
+    [k / sum for k in half]
+}
+
+/// Index of `i + offset` along an axis of length `n`, or `.None` for a transparent border.
+priv fn neighbor(i: u64, offset: i64, n: u64, border: Border) -> Option<u64> {
+    let at = i.to_i64() + offset
+    if at >= 0 && at < n.to_i64() { return .Some(at.to_u64()) }
+    match border {
+        .Transparent => .None
+        .Extend => .Some(if at < 0 { 0 } else { n - 1 })
+    }
+}
+
+priv fn convolve_rows(src: [f32], mut dst: Vec<f32>, w: u64, h: u64, channels: u64, kernel: [f32], border: Border) {
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..channels {
+                let sum = src[(y * w + x) * channels + c] * kernel[0]
+                for k in 1..kernel.len() {
+                    let pair: f32 = 0.0
+                    if neighbor(x, k.to_i64(), w, border) is .Some(n) { pair += src[(y * w + n) * channels + c] }
+                    if neighbor(x, -k.to_i64(), w, border) is .Some(n) { pair += src[(y * w + n) * channels + c] }
+                    sum += pair * kernel[k]
+                }
+                dst[(y * w + x) * channels + c] = sum
+            }
+        }
+    }
+}
+
+/// Works a whole row at a time, which keeps memory access sequential.
+priv fn convolve_columns(src: [f32], mut dst: Vec<f32>, w: u64, h: u64, channels: u64, kernel: [f32], border: Border) {
+    let n = w * channels
+    for y in 0..h {
+        for i in 0..n { dst[y * n + i] = src[y * n + i] * kernel[0] }
+        for k in 1..kernel.len() {
+            for offset in [k.to_i64(), -k.to_i64()] {
+                if neighbor(y, offset, h, border) is .Some(from) { add_row(mut dst, y * n, src, from * n, n, kernel[k]) }
+            }
+        }
+    }
+}
+
+priv fn add_row(mut dst: Vec<f32>, to: u64, src: [f32], from: u64, n: u64, k: f32) {
+    for i in 0..n { dst[to + i] += src[from + i] * k }
+}
+
+/// Mean over `2r + 1` samples plus `edge` of the next one on each side.
+priv fn box_rows(src: [f32], mut dst: Vec<f32>, w: u64, h: u64, channels: u64, r: u64, edge: f32, border: Border) {
+    let norm = 1.0 / (2.0 * r.to_f32() + 1.0 + 2.0 * edge)
+    let reach = r.to_i64()
+    for y in 0..h {
+        for c in 0..channels {
+            let base = y * w * channels + c
+            let sum: f32 = 0.0
+            for k in -reach..reach + 1 {
+                if neighbor(0, k, w, border) is .Some(n) { sum += src[base + n * channels] }
+            }
+            for x in 0..w {
+                let tips: f32 = 0.0
+                let next: f32 = 0.0
+                if neighbor(x, reach + 1, w, border) is .Some(n) { next = src[base + n * channels] }
+                if neighbor(x, -reach - 1, w, border) is .Some(n) { tips = src[base + n * channels] }
+                dst[base + x * channels] = std.f32.max((sum + (tips + next) * edge) * norm, 0.0)
+                sum += next
+                if neighbor(x, -reach, w, border) is .Some(n) { sum -= src[base + n * channels] }
+            }
+        }
+    }
+}
+
+priv fn box_columns(src: [f32], mut dst: Vec<f32>, w: u64, h: u64, channels: u64, r: u64, edge: f32, border: Border) {
+    let norm = 1.0 / (2.0 * r.to_f32() + 1.0 + 2.0 * edge)
+    let reach = r.to_i64()
+    let n = w * channels
+    let sum: Vec<f32> = Vec.filled(n, 0.0)
+    for k in -reach..reach + 1 {
+        if neighbor(0, k, h, border) is .Some(row) { add_row(mut sum, 0, src, row * n, n, 1.0) }
+    }
+    for y in 0..h {
+        for i in 0..n { dst[y * n + i] = sum[i] * norm }
+        if neighbor(y, -reach - 1, h, border) is .Some(row) { add_row(mut dst, y * n, src, row * n, n, edge * norm) }
+        if neighbor(y, reach + 1, h, border) is .Some(row) {
+            add_row(mut dst, y * n, src, row * n, n, edge * norm)
+            add_row(mut sum, 0, src, row * n, n, 1.0)
+        }
+        if neighbor(y, -reach, h, border) is .Some(row) { add_row(mut sum, 0, src, row * n, n, -1.0) }
+        for i in 0..n { dst[y * n + i] = std.f32.max(dst[y * n + i], 0.0) }
+    }
+}

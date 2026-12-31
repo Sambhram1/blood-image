@@ -1,0 +1,250 @@
+namespace blood_visual_mcp
+
+fn topics() -> Vec<str> { ["api-reference", "typography", "composition", "colors", "effects", "textures", "quality-checklist"] }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DrawArgs {
+    source: str
+    name: str = "drawing"
+    format: str = "png"
+    quality: str = "standard"
+    scale: f64 = 1.0
+    supersample: u32 = 1
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct CheckArgs { source: str, name: str = "drawing" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct TopicArgs { topic: str = "api-reference" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct PathArgs { path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct NameArgs { name: str = "drawing" }
+
+@derive(std.Json)
+struct Metadata { path: str, format: str, width: u32, height: u32, bytes: u64, transparent_pixels: u64 }
+
+@derive(std.Json)
+struct Preset { name: str, background: str, surface: str, ink: str, muted: str, accent: str, accent_two: str, display_family: str, display_weight: u32, radius: f64 }
+
+@derive(std.Json)
+struct Presets { presets: Vec<Preset> }
+
+@derive(std.Json)
+struct Capabilities {
+    version: str
+    renderer: str
+    max_dimension: u32
+    max_pixels: u64
+    formats: Vec<str>
+    fonts: Vec<str>
+    blend_modes: Vec<str>
+    effects: Vec<str>
+    textures: Vec<str>
+    paints: Vec<str>
+    qualities: Vec<str>
+    not_supported: Vec<str>
+}
+
+fn catalog() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let source = r#""source":{"type":"string","description":"Blood source defining `pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error }`. Leave out the namespace line."}"#
+    let name = r#""name":{"type":"string","pattern":"^[a-z][a-z0-9_]{0,39}$","description":"Names the output file; reuse it to iterate. Default: drawing"}"#
+    let reads = mcp.Tool.Annotations { read_only_hint: .Some(true) }
+    [
+        mcp.Tool.new("get_capabilities", "Lists formats, size limits, bundled fonts, blend modes, effects, textures, and what is not supported.", mcp.Schema.empty_object()).with_annotations(reads.clone())
+        mcp.Tool.new("get_api_reference", "Returns one part of the drawing guide. Start with api-reference.", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\",\"enum\":[\"${std.text.join(topics(), "\",\"")}\"]}}}")?).with_annotations(reads.clone())
+        mcp.Tool.new("list_presets", "Lists the 12 themes with their colours and type.", mcp.Schema.empty_object()).with_annotations(reads.clone())
+        mcp.Tool.new("validate", "Compiles a drawing, renders a fast draft and reports problems such as text overflow or off-canvas elements. Returns a draft with every element's box outlined. It does not judge how good the design looks.", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$source,$name},\"required\":[\"source\"]}")?)
+        mcp.Tool.new("render", "Compiles a drawing and writes the finished image to out/<name>.<format>. Returns the path, a report and a small preview.", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$source,$name,\"format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpg\",\"webp\",\"bmp\"]},\"quality\":{\"type\":\"string\",\"enum\":[\"draft\",\"standard\",\"best\"]},\"scale\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":8},\"supersample\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4}},\"required\":[\"source\"]}")?)
+        mcp.Tool.new("get_image_metadata", "Reads format, size and transparency of an image under out/.", mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?).with_annotations(reads.clone())
+        mcp.Tool.new("get_render_errors", "Repeats the last validate or render outcome for a drawing name in this session.", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{$name}}")?).with_annotations(move reads)
+    ]
+}
+
+fn answer(mut state: State, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Process } {
+    try {
+        match call.name {
+            "get_capabilities" => mcp.Tool.Result.structured(capabilities(state)?)?
+            "list_presets" => mcp.Tool.Result.structured(Presets { presets: [preset(s) for s in STYLES] })?
+            "get_api_reference" => {
+                let args = call.decode<TopicArgs>()?
+                if !topics().contains(args.topic) { return refused("unknown topic \"${args.topic}\"; choose one of ${std.text.join(topics(), ", ")}") }
+                mcp.Tool.Result.text(std.sys.Fs.read_text("${state.home}/agent-skill/references/${args.topic}.md")?)
+            }
+            "validate" => {
+                let args = call.decode<CheckArgs>()?
+                let job = "studio.Job { overlay: \"out/preview/${args.name}-boxes.jpg\", options: visual.RenderOptions { quality: .Draft } }"
+                draw(mut state, args.name, args.source, job)?
+            }
+            "render" => {
+                let args = call.decode<DrawArgs>()?
+                let quality = match args.quality {
+                    "draft" => "Draft"
+                    "standard" => "Standard"
+                    "best" => "Best"
+                    _ => return refused("quality must be draft, standard or best")
+                }
+                let formats: Vec<str> = ["png", "jpg", "webp", "bmp"]
+                if !formats.contains(args.format) { return refused("format must be png, jpg, webp or bmp") }
+                if !(args.scale > 0.0 && args.scale <= 8.0) { return refused("scale must be above 0 and at most 8") }
+                if args.supersample < 1 || args.supersample > 4 { return refused("supersample must be 1 to 4") }
+                let job = "studio.Job { output: \"out/${args.name}.${args.format}\", preview: \"out/preview/${args.name}.jpg\", options: visual.RenderOptions { quality: .$quality, scale: ${args.scale}, supersample: ${args.supersample} } }"
+                draw(mut state, args.name, args.source, job)?
+            }
+            "get_image_metadata" => {
+                let args = call.decode<PathArgs>()?
+                metadata(state, args.path)?
+            }
+            "get_render_errors" => {
+                let args = call.decode<NameArgs>()?
+                for o in state.outcomes { if o.0 == args.name { return described(o.1)? } }
+                refused("nothing named \"${args.name}\" has been validated or rendered in this session")
+            }
+            _ => refused("unknown tool ${call.name}")
+        }
+    } catch {
+        std.json.Bad { at, field, expected, .. } => refused("argument ${field ?? "object"}: expected $expected at byte $at")
+        mcp.Error { message, .. } => refused(message)
+        std.sys.IoError { kind, path } => refused("$kind at $path")
+        std.Malformed { at } => refused("the file is not UTF-8 at byte $at")
+        e => refused("$e")
+    }
+}
+
+/// An error result that carries the same structure as every other failure.
+fn refused(message: str) -> mcp.Tool.Result {
+    described(Outcome { stage: "arguments", message: message.clone() }) catch { mcp.Error { message: why, .. } => mcp.Tool.Result.error("$message ($why)") }
+}
+
+fn described(o: Outcome) -> mcp.Tool.Result fails { mcp.Error } {
+    let r = mcp.Tool.Result.structured(o)?
+    if o.stage != "done" { r.status = .Error }
+    r
+}
+
+/// Compiles and runs one drawing. The drawing lives in its own namespace and cannot declare
+/// `needs`, because the host calls it from a function that has none: Blood refuses to compile a
+/// drawing that reads files, starts programs or opens connections.
+fn draw(mut state: State, name: str, source: str, job: str) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Process } fails { mcp.Error, std.sys.IoError } {
+    if !is_plain_name(name) { return refused("name must match [a-z][a-z0-9_]{0,39}") }
+    if source.len() > 400_000 { return refused("source is larger than 400000 bytes") }
+    if source.trim_start().starts_with("namespace ") { return refused("leave out the namespace line; it is added for you") }
+    let space = "drawings.$name"
+    let folder = "drawings/src/$name"
+    std.sys.Fs.make_dir_all("${state.home}/$folder")?
+    std.sys.Fs.make_dir_all("${state.home}/out/preview")?
+    let file = "$folder/drawing.blood"
+    std.sys.Fs.write("${state.home}/$file", std.bytes.of_str("namespace $space\n$source"))?
+    std.sys.Fs.write("${state.home}/$folder/host.blood", std.bytes.of_str(host_source(space, job)))?
+
+    let program = "out/preview/$name.exe"
+    let built = run(state, [state.blood.clone(), "build", "$space.host.main", "-o", program.clone(), "--no-color"], 180)?
+    let outcome = if !succeeded(built) {
+        // Blood parses every file of a package, so one unfinished drawing would stop all others.
+        std.sys.Fs.remove("${state.home}/$folder/host.blood")?
+        std.sys.Fs.rename("${state.home}/$file", "${state.home}/$folder/failed.txt")?
+        Outcome { stage: "compile", message: if built.timed_out { "the compiler took longer than 180 s" } else { "the drawing does not compile" }, diagnostics: clipped("${built.stdout}${built.stderr}"), file: "$folder/failed.txt" }
+    } else {
+        let ran = run(state, ["${state.home}/$program"], 300)?
+        let report = parsed(ran.stdout)
+        if succeeded(ran) && report.is_some() {
+            Outcome { stage: "done", file, report }
+        } else {
+            Outcome { stage: "render", message: if ran.timed_out { "rendering took longer than 300 s" } else { "the drawing failed while running" }, diagnostics: clipped("${ran.stdout}${ran.stderr}"), file }
+        }
+    }
+    let result = described(outcome)?
+    if outcome.report is .Some(r) {
+        let picture = if r.preview.is_empty() { r.overlay.clone() } else { r.preview.clone() }
+        let bytes = std.sys.Fs.read("${state.home}/$picture")?
+        result.content.push(.Image { data_base64: std.enc.base64_str(bytes, .Standard), mime_type: "image/jpeg" })
+    }
+    state.outcomes.retain { o => o.0 != name }
+    state.outcomes.push((name.clone(), outcome))
+    result
+}
+
+fn parsed(text: str) -> Option<studio.Report> {
+    match try std.json.decode<studio.Report>(text.trim()) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
+}
+
+fn host_source(space: str, job: str) -> str {
+    "namespace $space.host\n\npriv fn drawing(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } { $space.draw(move fonts)? }\n\npub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {\n    studio.report(drawing(visual.Fonts.load(\"assets/fonts\")?)?, $job)?\n}\n"
+}
+
+fn run(state: State, words: [str], seconds: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(words[0])
+    for w in words[1..] { c.args.push(w.clone()) }
+    c.cwd = state.home.clone()
+    c.timeout_ns = seconds * 1_000_000_000
+    std.sys.Process.run_status(c)?
+}
+
+fn succeeded(o: std.sys.Output) -> bool { !o.timed_out && o.status is .Code { code: 0 } }
+
+/// The start of long compiler output: the first errors usually cause the rest.
+fn clipped(text: str) -> str { if text.len() <= 6000 { text.clone() } else { "${text[0..text.floor_char_boundary(6000)]}\n... cut" } }
+
+fn is_plain_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 || b.len() > 40 || b[0] < 97 || b[0] > 122 { return false }
+    for c in b { if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false } }
+    true
+}
+
+fn metadata(state: State, path: str) -> mcp.Tool.Result needs { std.sys.Fs } fails { mcp.Error, visual.Error, std.sys.IoError } {
+    if !path.starts_with("out/") || path.contains("..") || path.contains(":") || path.contains("\\") { return refused("path must be inside out/, such as out/drawing.png") }
+    let full = "${state.home}/$path"
+    let bytes = std.sys.Fs.read(full)?.len()
+    let c = visual.Canvas.read(full)?
+    let clear: u64 = 0
+    for y in 0..c.height() { for x in 0..c.width() { if c.pixel(x, y) is .Some(p) { if p.a < 0.999 { clear += 1 } } } }
+    mcp.Tool.Result.structured(Metadata { path: path.clone(), format: path[(path.rfind(".") ?? 0) + 1..].clone(), width: c.width(), height: c.height(), bytes, transparent_pixels: clear })?
+}
+
+const STYLES: [visual.Style; 12] = [.Minimalist, .Swiss, .Editorial, .Luxury, .Brutalist, .Fintech, .Technology, .Corporate, .Retro, .Futuristic, .Cinematic, .Glass]
+
+fn preset(s: visual.Style) -> Preset {
+    let t = visual.Theme.of(s)
+    let shown = "$s"
+    Preset { name: shown[(shown.find(".") ?? 0) + 1..].clone(), background: hex(t.background), surface: hex(t.surface), ink: hex(t.ink), muted: hex(t.muted), accent: hex(t.accent), accent_two: hex(t.accent_two), display_family: t.display.family.clone(), display_weight: t.display.weight, radius: t.radius.to_f64() }
+}
+
+fn hex(c: visual.Color) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for v in [c.r, c.g, c.b, c.a] {
+        let n = (v * 255.0).round().to_u64()
+        out.push(digits[n / 16..n / 16 + 1])
+        out.push(digits[n % 16..n % 16 + 1])
+    }
+    out
+}
+
+fn capabilities(state: State) -> Capabilities needs { std.sys.Fs } fails { visual.Error, std.sys.IoError } {
+    Capabilities {
+        version: "0.1.0"
+        renderer: "CPU"
+        max_dimension: visual.MAX_DIMENSION
+        max_pixels: visual.MAX_PIXELS
+        formats: ["png", "jpg", "webp", "bmp"]
+        fonts: visual.Fonts.load("${state.home}/assets/fonts")?.describe()
+        blend_modes: ["Normal", "Multiply", "Screen", "Overlay", "SoftLight", "HardLight", "Difference", "Darken", "Lighten", "ColorDodge", "ColorBurn", "Add"]
+        effects: ["Blur", "BoxBlur", "MotionBlur", "DropShadow", "InnerShadow", "OuterGlow", "InnerGlow", "Sharpen", "Adjust", "Grain", "Vignette", "Displace"]
+        textures: ["Perlin", "Simplex", "Fbm", "Turbulence", "Ridged", "Voronoi", "Cracks", "Cells", "Marble", "Wood", "Stone", "Metal", "Fabric", "Paper", "Grain", "Organic"]
+        paints: ["Solid", "Linear", "Radial", "Conic", "Textured"]
+        qualities: ["draft", "standard", "best"]
+        not_supported: ["GPU rendering", "variable fonts", "CFF outlines (.otf)", "right-to-left and complex scripts", "colour emoji", "loading pictures through this server"]
+    }
+}

@@ -1,0 +1,419 @@
+namespace photon
+
+/// A tree of boxes over all triangles, balls and hair pieces, so that a ray tests few of them.
+/// Every node holds up to eight children, whose boxes are tested together. Primitive numbers count
+/// the triangles first, then the balls, then the hair pieces.
+struct Bvh {
+    /// 48 numbers per node: low x of all eight children, high x, then the same for y and z.
+    bounds: Vec<f32>
+    /// 8 per node. An inner child is its node; a leaf is `LEAF`, its size and its place in `order`.
+    children: Vec<u32>
+    order: Vec<u32>
+    /// The shapes themselves in the order of `order`, so that a leaf reads one stretch of memory.
+    shapes: Vec<[f32; 9]>
+}
+
+priv const NOTHING: u32 = 0xFFFFFFFF
+
+priv const LEAF: u32 = 0x80000000
+
+/// Leaves name at most 15 shapes, and at most 134 million shapes fit.
+priv const LEAF_SHIFT: u32 = 27
+
+/// `u` and `v` weigh the second and third corner of a triangle; `u` is the place along a hair.
+@derive(Copy)
+struct Hit { t: f32, prim: u32, u: f32, v: f32 }
+
+priv const BINS: u64 = 12
+
+@derive(Copy)
+struct Bin { lo: V3, hi: V3, count: u32 }
+
+fn Bin.none() -> Bin {
+    let far = std.f32.INFINITY
+    Bin { lo: v3(far, far, far), hi: v3(-far, -far, -far), count: 0 }
+}
+
+@inline
+fn Bin.with(a: Bin, b: Bin) -> Bin { Bin { lo: a.lo.lowest(b.lo), hi: a.hi.highest(b.hi), count: a.count + b.count } }
+
+/// Half the surface area: proportional to how many rays meet the box.
+@inline
+fn Bin.half_area(b: Bin) -> f32 {
+    if b.count == 0 { return 0.0 }
+    let d = b.hi.sub(b.lo)
+    d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+@inline
+priv fn part(p: V3, axis: u32) -> f32 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+/// A node of the two-way tree that is built first: inner when `count` is 0, with its children at
+/// `first` and `first + 1`; otherwise a run of the order.
+@derive(Copy)
+struct Fork { lo: V3, hi: V3, first: u32, count: u32 }
+
+/// Part of the two-way tree, grown on its own; its order counts from its own start.
+struct Branch { forks: Vec<Fork>, order: Vec<u32> }
+
+priv fn shape_boxes(w: World) -> Vec<Bin> {
+    let boxes: Vec<Bin> = Vec.with_capacity(w.tris.len() + w.balls.len() + w.hairs.len())
+    for t in w.tris {
+        let b = t.a.add(t.e1)
+        let c = t.a.add(t.e2)
+        boxes.push(Bin { lo: t.a.lowest(b).lowest(c), hi: t.a.highest(b).highest(c), count: 1 })
+    }
+    for s in w.balls {
+        let r = v3(s.radius, s.radius, s.radius)
+        boxes.push(Bin { lo: s.center.sub(r), hi: s.center.add(r), count: 1 })
+    }
+    for h in w.hairs {
+        let b = h.a.add(h.ab)
+        let r = v3(h.ra, h.ra, h.ra)
+        boxes.push(Bin { lo: h.a.lowest(b).sub(r), hi: h.a.highest(b).add(r), count: 1 })
+    }
+    boxes
+}
+
+/// Grows the top of the tree on one core and its branches on all of them. The result is the same
+/// for any number of cores.
+fn Bvh.build(w: World) -> Bvh needs { std.tasks.Tasks } {
+    let boxes = shape_boxes(w)
+    let n = boxes.len().to_u32()
+    if n == 0 { return Bvh { bounds: [], children: [], order: [], shapes: [] } }
+    let top = grow(boxes, [i for i in 0..n], std.num.max(n / 48, 4096))
+    let pieces: Vec<Vec<u32>> = []
+    let homes: Vec<u64> = []
+    for i in 0..top.forks.len() {
+        let f = top.forks[i]
+        if f.count > 0 {
+            pieces.push([k for k in top.order[f.first.to_u64()..(f.first + f.count).to_u64()]])
+            homes.push(i)
+        }
+    }
+    let grown = std.tasks.par_map_dynamic(pieces, 1) { piece => grow(boxes, piece.clone(), 0) }
+    let forks = top.forks.clone()
+    let order: Vec<u32> = Vec.with_capacity(n.to_u64())
+    for i in 0..grown.len() {
+        let base = forks.len().to_u32()
+        let start = order.len().to_u32()
+        let g: Branch = grown[i]
+        for k in 0..g.forks.len() {
+            let f = g.forks[k]
+            // The branch's own root replaces the leaf it grew from.
+            let moved = if f.count > 0 { Fork { lo: f.lo, hi: f.hi, first: f.first + start, count: f.count } } else { Fork { lo: f.lo, hi: f.hi, first: f.first + base - 1, count: 0 } }
+            if k == 0 { forks[homes[i]] = moved } else { forks.push(moved) }
+        }
+        for k in g.order { order.push(k) }
+    }
+    widen(w, forks, order)
+}
+
+/// Splits where the surface area heuristic expects the fewest intersection tests, down to pieces
+/// of `enough` shapes (0: as far as it pays).
+priv fn grow(boxes: [Bin], move order: Vec<u32>, enough: u32) -> Branch {
+    let forks: Vec<Fork> = [Fork { lo: V3 {}, hi: V3 {}, first: 0, count: order.len().to_u32() }]
+    let todo: Vec<u64> = [0]
+    let bins: Vec<Bin> = Vec.filled(BINS * 3, Bin.none())
+    while !todo.is_empty() {
+        let at = todo.pop() ?? 0
+        let first = forks[at].first.to_u64()
+        let count = forks[at].count.to_u64()
+        let whole = Bin.none()
+        let middle = Bin.none()
+        for i in first..first + count {
+            let b = boxes[order[i].to_u64()]
+            whole = whole.with(b)
+            let c = b.lo.add(b.hi).scaled(0.5)
+            middle = middle.with(Bin { lo: c, hi: c, count: 1 })
+        }
+        forks[at] = Fork { lo: whole.lo, hi: whole.hi, first: first.to_u32(), count: count.to_u32() }
+        if count <= 2 || count <= enough.to_u64() { continue }
+        let size = middle.hi.sub(middle.lo)
+        for k in 0..BINS * 3 { bins[k] = Bin.none() }
+        for i in first..first + count {
+            let b = boxes[order[i].to_u64()]
+            for axis in 0..3u32 {
+                if part(size, axis) <= 0.0 { continue }
+                let k = axis.to_u64() * BINS + bin_of(b, axis, part(middle.lo, axis), part(size, axis))
+                bins[k] = bins[k].with(b)
+            }
+        }
+        let best = whole.half_area() * count.to_f32()
+        let best_axis: u32 = 3
+        let best_bin: u64 = 0
+        for axis in 0..3u32 {
+            if part(size, axis) <= 0.0 { continue }
+            let base = axis.to_u64() * BINS
+            let right: [f32; 12] = [0.0; 12]
+            let run = Bin.none()
+            for back in 1..BINS {
+                run = run.with(bins[base + BINS - back])
+                right[BINS - back] = run.half_area() * run.count.to_f32()
+            }
+            run = Bin.none()
+            for k in 1..BINS {
+                run = run.with(bins[base + k - 1])
+                // One box test costs about half as much as one shape test.
+                let cost = run.half_area() * run.count.to_f32() + right[k] + whole.half_area() * 0.5
+                if run.count > 0 && run.count.to_u64() < count && cost < best {
+                    best = cost
+                    best_axis = axis
+                    best_bin = k
+                }
+            }
+        }
+        // Everything overlaps: halve the list so that leaves stay small.
+        if best_axis == 3 && count <= 8 { continue }
+        let split = first
+        if best_axis == 3 {
+            split = first + count / 2
+        } else {
+            for i in first..first + count {
+                if bin_of(boxes[order[i].to_u64()], best_axis, part(middle.lo, best_axis), part(size, best_axis)) < best_bin {
+                    let keep = order[i]
+                    order[i] = order[split]
+                    order[split] = keep
+                    split += 1
+                }
+            }
+        }
+        let child = forks.len()
+        forks.push(Fork { lo: V3 {}, hi: V3 {}, first: first.to_u32(), count: (split - first).to_u32() })
+        forks.push(Fork { lo: V3 {}, hi: V3 {}, first: split.to_u32(), count: (first + count - split).to_u32() })
+        forks[at] = Fork { lo: whole.lo, hi: whole.hi, first: child.to_u32(), count: 0 }
+        todo.push(child)
+        todo.push(child + 1)
+    }
+    Branch { forks, order }
+}
+
+@inline
+priv fn bin_of(b: Bin, axis: u32, from: f32, size: f32) -> u64 {
+    let c = (part(b.lo, axis) + part(b.hi, axis)) * 0.5
+    std.num.min(((c - from) / size * BINS.to_f32()).to_u64(), BINS - 1)
+}
+
+priv fn pack(w: World, order: [u32]) -> Vec<[f32; 9]> {
+    let shapes: Vec<[f32; 9]> = Vec.with_capacity(order.len())
+    let triangles = w.tris.len()
+    let solids = triangles + w.balls.len()
+    for p in order {
+        let i = p.to_u64()
+        if i < triangles {
+            let t = w.tris[i]
+            shapes.push([t.a.x, t.a.y, t.a.z, t.e1.x, t.e1.y, t.e1.z, t.e2.x, t.e2.y, t.e2.z])
+        } else if i < solids {
+            let s = w.balls[i - triangles]
+            shapes.push([s.center.x, s.center.y, s.center.z, s.radius, 0.0, 0.0, 0.0, 0.0, 0.0])
+        } else {
+            let h = w.hairs[i - solids]
+            shapes.push([h.a.x, h.a.y, h.a.z, h.ab.x, h.ab.y, h.ab.z, h.ra, h.rb, 0.0])
+        }
+    }
+    shapes
+}
+
+/// All shapes without a tree.
+priv fn flat_list(w: World) -> Bvh {
+    let order = [i for i in 0..(w.tris.len() + w.balls.len() + w.hairs.len()).to_u32()]
+    let shapes = pack(w, order)
+    Bvh { bounds: [], children: [], order, shapes }
+}
+
+/// Turns the two-way tree into an eight-way one by opening the largest child until eight are found.
+priv fn widen(w: World, forks: [Fork], move order: Vec<u32>) -> Bvh {
+    let shapes = pack(w, order)
+    let out = Bvh { bounds: [], children: [], order, shapes }
+    out.add_node()
+    // Pairs of a fork and the wide node that takes its children.
+    let todo: Vec<(u32, u32)> = [(0, 0)]
+    while !todo.is_empty() {
+        let (from, node) = todo.pop() ?? (0, 0)
+        let kids: Vec<u32> = [from]
+        while kids.len() < 8 {
+            let widest: f32 = -1.0
+            let pick: u64 = 8
+            for i in 0..kids.len() {
+                let f = forks[kids[i].to_u64()]
+                if f.count > 0 { continue }
+                let area = Bin { lo: f.lo, hi: f.hi, count: 1 }.half_area()
+                if area > widest { widest = area; pick = i }
+            }
+            if pick == 8 { break }
+            let first = forks[kids[pick].to_u64()].first
+            kids[pick] = first
+            kids.push(first + 1)
+        }
+        for i in 0..kids.len() {
+            let f = forks[kids[i].to_u64()]
+            let at = node.to_u64() * 48 + i
+            for (k, v) in [(0u64, f.lo.x), (8, f.hi.x), (16, f.lo.y), (24, f.hi.y), (32, f.lo.z), (40, f.hi.z)] { out.bounds[at + k] = v }
+            if f.count > 0 {
+                out.children[node.to_u64() * 8 + i] = LEAF | (f.count << LEAF_SHIFT) | f.first
+            } else {
+                let next = out.add_node()
+                out.children[node.to_u64() * 8 + i] = next
+                todo.push((kids[i], next))
+            }
+        }
+    }
+    out
+}
+
+/// A node whose eight children are boxes turned inside out, which no ray enters.
+fn Bvh.add_node(mut b: Bvh) -> u32 {
+    let id = (b.children.len() / 8).to_u32()
+    for _ in 0..3u32 {
+        for _ in 0..8u32 { b.bounds.push(std.f32.INFINITY) }
+        for _ in 0..8u32 { b.bounds.push(std.f32.NEG_INFINITY) }
+    }
+    for _ in 0..8u32 { b.children.push(0) }
+    id
+}
+
+@inline
+priv fn safe_inverse(v: f32) -> f32 { if v.abs() < 1e-12 { if v < 0.0 { -1e12 } else { 1e12 } } else { 1.0 / v } }
+
+/// The nearest thing between `near` and `far` along the ray.
+fn Bvh.hit(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32) -> Hit { b.search(w, o, d, near, far, false) }
+
+/// Whether anything lies between `near` and `far`.
+fn Bvh.blocked(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32) -> bool { b.search(w, o, d, near, far, true).prim != NOTHING }
+
+/// The nearest triangle or ball closer than `far`; hair does not count. For light below skin.
+fn Bvh.solid(b: Bvh, w: World, o: V3, d: V3, far: f32) -> Hit {
+    let near: f32 = 0.0
+    while true {
+        let h = b.search(w, o, d, near, far, false)
+        if h.prim == NOTHING || h.prim.to_u64() < w.tris.len() + w.balls.len() { return h }
+        near = std.f32.max(h.t, near + 1e-6)
+    }
+    Hit { t: far, prim: NOTHING, u: 0.0, v: 0.0 }
+}
+
+priv fn Bvh.search(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32, any: bool) -> Hit {
+    let best = Hit { t: far, prim: NOTHING, u: 0.0, v: 0.0 }
+    if b.order.is_empty() { return best }
+    let triangles = w.tris.len().to_u32()
+    let solids = triangles + w.balls.len().to_u32()
+    let ix = safe_inverse(d.x)
+    let iy = safe_inverse(d.y)
+    let iz = safe_inverse(d.z)
+    let (vx, vy, vz) = (std.simd.f32x8.splat(ix), std.simd.f32x8.splat(iy), std.simd.f32x8.splat(iz))
+    let (ox, oy, oz) = (std.simd.f32x8.splat(o.x), std.simd.f32x8.splat(o.y), std.simd.f32x8.splat(o.z))
+    // Which side of a box the ray meets first depends only on its direction.
+    let sx: u64 = if ix < 0.0 { 8 } else { 0 }
+    let sy: u64 = if iy < 0.0 { 8 } else { 0 }
+    let sz: u64 = if iz < 0.0 { 8 } else { 0 }
+    let slack = std.simd.f32x8.splat(1.0000004)
+    let start = std.simd.f32x8.splat(near)
+    let stack: [u32; 192] = [0; 192]
+    let reach: [f32; 192] = [0.0; 192]
+    let depth: u64 = 0
+    let at: u32 = 0
+    while true {
+        if at & LEAF == 0 {
+            let base = at.to_u64() * 48
+            let x0 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(b.bounds, base + sx), ox), vx)
+            let x1 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(b.bounds, base + 8 - sx), ox), vx)
+            let y0 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(b.bounds, base + 16 + sy), oy), vy)
+            let y1 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(b.bounds, base + 24 - sy), oy), vy)
+            let z0 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(b.bounds, base + 32 + sz), oz), vz)
+            let z1 = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(b.bounds, base + 40 - sz), oz), vz)
+            let enter = std.simd.f32x8.max(std.simd.f32x8.max(x0, y0), std.simd.f32x8.max(z0, start))
+            let leave = std.simd.f32x8.mul(std.simd.f32x8.min(std.simd.f32x8.min(x1, y1), std.simd.f32x8.min(z1, std.simd.f32x8.splat(best.t))), slack)
+            let mask = std.simd.boolx8.bitmask(enter <= leave)
+            if mask != 0 {
+                let from = std.simd.f32x8.to_array(enter)
+                // Go on with the nearest child; the others wait.
+                let nearest = std.f32.INFINITY
+                let next: u32 = 0
+                let found = false
+                while mask != 0 {
+                    let k = mask.trailing_zeros().to_u64()
+                    mask = mask & (mask - 1)
+                    let child = b.children[at.to_u64() * 8 + k]
+                    if !found {
+                        found = true
+                        nearest = from[k]
+                        next = child
+                    } else if from[k] < nearest {
+                        stack[depth] = next
+                        reach[depth] = nearest
+                        depth += 1
+                        nearest = from[k]
+                        next = child
+                    } else {
+                        stack[depth] = child
+                        reach[depth] = from[k]
+                        depth += 1
+                    }
+                }
+                at = next
+                continue
+            }
+        } else {
+            let first = (at & 0x07FFFFFF).to_u64()
+            for i in first..first + ((at >> LEAF_SHIFT) & 15).to_u64() { meet(b.shapes[i], b.order[i], triangles, solids, o, d, near, mut best) }
+            if any && best.prim != NOTHING { return best }
+        }
+        while true {
+            if depth == 0 { return best }
+            depth -= 1
+            if reach[depth] <= best.t { break }
+        }
+        at = stack[depth]
+    }
+    best
+}
+
+/// Tests one shape and keeps it in `best` if it is nearer.
+@inline
+priv fn meet(s: [f32; 9], prim: u32, triangles: u32, solids: u32, o: V3, d: V3, near: f32, mut best: Hit) {
+    let a = v3(s[0], s[1], s[2])
+    let e1 = v3(s[3], s[4], s[5])
+    if prim >= solids {
+        let f = o.sub(a)
+        let along = d.dot(e1)
+        let start = d.dot(f)
+        let bend = e1.dot(e1) - along * along
+        let k = if bend > 1e-14 { std.f32.clamp((e1.dot(f) - along * start) / bend, 0.0, 1.0) } else { 0.0 }
+        let dist = k * along - start
+        if dist <= near || dist >= best.t { return }
+        let gap = f.add(d.scaled(dist)).sub(e1.scaled(k))
+        let r = s[6] + (s[7] - s[6]) * k
+        if gap.dot(gap) < r * r { best = Hit { t: dist, prim, u: k, v: 0.0 } }
+    } else if prim < triangles {
+        let e2 = v3(s[6], s[7], s[8])
+        let p = d.cross(e2)
+        let det = e1.dot(p)
+        if det == 0.0 { return }
+        let k = 1.0 / det
+        let q = o.sub(a)
+        let u = q.dot(p) * k
+        if u < 0.0 || u > 1.0 { return }
+        let c = q.cross(e1)
+        let v = d.dot(c) * k
+        if v < 0.0 || u + v > 1.0 { return }
+        let dist = e2.dot(c) * k
+        if dist > near && dist < best.t { best = Hit { t: dist, prim, u, v } }
+    } else {
+        let dist = Ball { center: a, radius: s[3], material: 0 }.meet(o, d, near)
+        if dist < best.t { best = Hit { t: dist, prim, u: 0.0, v: 0.0 } }
+    }
+}
+
+/// Distance to the ball beyond `near`, or infinity. The offset form stays exact for small, far balls.
+fn Ball.meet(s: Ball, o: V3, d: V3, near: f32) -> f32 {
+    let f = o.sub(s.center)
+    let b = -f.dot(d)
+    let off = f.add(d.scaled(b))
+    let left = s.radius * s.radius - off.dot(off)
+    if left < 0.0 { return std.f32.INFINITY }
+    let q = b + (if b >= 0.0 { left.sqrt() } else { -left.sqrt() })
+    let c = f.dot(f) - s.radius * s.radius
+    let t0 = std.f32.min(q, c / q)
+    let t1 = std.f32.max(q, c / q)
+    if t0 > near { t0 } else if t1 > near { t1 } else { std.f32.INFINITY }
+}

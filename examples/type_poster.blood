@@ -1,0 +1,39 @@
+namespace examples.type_poster
+
+/// Swiss-style concert poster: one grid, two weights, one accent colour.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1080, 1350, move fonts)?
+    let paper = visual.Color.hex("#F2EDE4")?
+    let ink = visual.Paint.hex("#15130F")?
+    let red = visual.Paint.hex("#E2341D")?
+    s.background(.Solid(paper))
+
+    // Concentric arcs echo a struck string; they bleed off the right edge.
+    let center = visual.Point.at(870.0, 520.0)
+    for i in 0..15u32 {
+        let r = 70.0 + i.to_f32() * 30.0
+        let arc = visual.Path.new()
+        arc.arc(center, r, 90.0 + i.to_f32() * 7.0, 180.0)
+        s.stroke(arc, red, visual.Stroke { width: 17.0 - i.to_f32() * 0.95 })
+    }
+    s.fill(visual.Path.circle(center.x, center.y, 42.0), ink)
+
+    let small = visual.TextStyle { size: 21.0, weight: 500, line_height: 1.45 }
+    let _ = s.text("Kammermusiksaal\nHerbstzyklus Nr. 4", 72.0, 100.0, small, ink)?
+    let _ = s.text("14.11.", 1010.0, 1130.0, visual.TextStyle { size: 104.0, weight: 300, letter_spacing: -0.05, align: .Right }, red)?
+
+    let head = visual.TextStyle { size: 188.0, weight: 900, letter_spacing: -0.03, line_height: 0.86 }
+    let _ = s.text("Avant\nTöne", 65.0, 968.0, head, ink)?
+
+    s.fill(visual.Path.rect(visual.Rect.new(72.0, 1178.0, 936.0, 3.0)), ink)
+    let body = visual.TextStyle { size: 20.0, line_height: 1.45 }
+    let _ = s.text_box("Four works for prepared piano, bowed glass and a room that answers back.", visual.Rect.new(72.0, 1200.0, 380.0, 100.0), body, ink)?
+    let _ = s.text_box("Werke von Aylin Vatan, Tomás Wóycik und Yara Kovač", visual.Rect.new(504.0, 1200.0, 290.0, 100.0), body, ink)?
+    let _ = s.text("20:00", 1008.0, 1244.0, visual.TextStyle { size: 48.0, weight: 700, letter_spacing: -0.03, align: .Right }, ink)?
+    s
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let s = draw(visual.Fonts.load("assets/fonts")?)?
+    visual.finish(s, "out/type_poster.png")?
+}

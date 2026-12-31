@@ -1,0 +1,133 @@
+namespace photon
+
+/// Triangles with a normal at every corner. Generators point normals outwards.
+@derive(Eq, Show)
+pub struct Mesh { pub points: Vec<V3>, pub normals: Vec<V3>, pub faces: Vec<(u32, u32, u32)> }
+
+/// Where a mesh goes: scaled, then turned (degrees about x, y, z), then moved.
+@derive(Copy, Eq, Show)
+pub struct Place { pub at: V3 = V3 {}, pub turn: V3 = V3 {}, pub scale: f32 = 1.0 }
+
+pub fn Mesh.empty() -> Mesh { Mesh { points: [], normals: [], faces: [] } }
+
+/// The parallelogram `corner`, `corner + u`, `corner + v`, facing `u x v`.
+pub fn Mesh.quad(corner: V3, u: V3, v: V3) -> Mesh {
+    let n = u.cross(v).unit()
+    Mesh { points: [corner, corner.add(u), corner.add(u).add(v), corner.add(v)], normals: [n, n, n, n], faces: [(0, 1, 2), (0, 2, 3)] }
+}
+
+/// Adds a grid of `(columns + 1) * (rows + 1)` vertices already in row order.
+priv fn Mesh.push_grid(mut m: Mesh, points: [V3], normals: [V3], columns: u32) {
+    let first = m.points.len().to_u32()
+    let rows = points.len().to_u32() / (columns + 1) - 1
+    for p in points { m.points.push(p) }
+    for n in normals { m.normals.push(n) }
+    for j in 0..rows {
+        for i in 0..columns {
+            let a = first + j * (columns + 1) + i
+            let b = a + columns + 1
+            m.faces.push((a, a + 1, b + 1))
+            m.faces.push((a, b + 1, b))
+        }
+    }
+}
+
+/// A box centred on the origin whose edges are rounded by `radius`, with `steps` facets per edge.
+/// A small radius matters: real edges catch light, perfectly sharp ones look computed.
+pub fn Mesh.rounded_box(size: V3, radius: f32, steps: u32) -> Mesh {
+    let m = Mesh.empty()
+    let half = size.scaled(0.5)
+    let r = std.f32.clamp(radius, 1e-5, std.f32.min(half.x, std.f32.min(half.y, half.z)) * 0.999)
+    let core = v3(half.x - r, half.y - r, half.z - r)
+    for axis in 0..3u32 {
+        for side in [-1.0f32, 1.0] {
+            let us = edge_steps(if axis == 0 { core.y } else if axis == 1 { core.z } else { core.x }, r, steps)
+            let vs = edge_steps(if axis == 0 { core.z } else if axis == 1 { core.x } else { core.y }, r, steps)
+            let points: Vec<V3> = []
+            let normals: Vec<V3> = []
+            for v in vs {
+                for u in us {
+                    let p = if axis == 0 { v3(side * half.x, u, v) } else if axis == 1 { v3(v, side * half.y, u) } else { v3(u, v, side * half.z) }
+                    let inner = v3(std.f32.clamp(p.x, -core.x, core.x), std.f32.clamp(p.y, -core.y, core.y), std.f32.clamp(p.z, -core.z, core.z))
+                    let n = p.sub(inner).unit()
+                    points.push(inner.add(n.scaled(r)))
+                    normals.push(n)
+                }
+            }
+            m.push_grid(points, normals, (us.len() - 1).to_u32())
+        }
+    }
+    m
+}
+
+/// Grid lines across one side of a rounded box: `steps` in each corner, evenly spaced in angle.
+priv fn edge_steps(core: f32, r: f32, steps: u32) -> Vec<f32> {
+    let bend = [(i.to_f32() / steps.to_f32() * std.f32.PI / 4.0).tan() * r for i in 0..steps + 1]
+    let out = [-core - bend[steps.to_u64() - i] for i in 0..steps.to_u64() + 1]
+    for b in bend { out.push(core + b) }
+    out
+}
+
+/// Turns the outline `(radius, height)`, listed from bottom to top along the outside, about the y
+/// axis. Corners sharper than `crease` degrees stay sharp.
+pub fn Mesh.lathe(outline: [(f32, f32)], segments: u32, crease: f32) -> Mesh {
+    let m = Mesh.empty()
+    let limit = (crease * std.f32.PI / 180.0).cos()
+    let slopes = [side_normal(outline[i], outline[i + 1]) for i in 0..outline.len() - 1]
+    for i in 0..slopes.len() {
+        let low = if i > 0 && slopes[i - 1].dot(slopes[i]) > limit { slopes[i - 1].add(slopes[i]).unit() } else { slopes[i] }
+        let high = if i + 1 < slopes.len() && slopes[i + 1].dot(slopes[i]) > limit { slopes[i + 1].add(slopes[i]).unit() } else { slopes[i] }
+        let points: Vec<V3> = []
+        let normals: Vec<V3> = []
+        for row in 0..2u64 {
+            let (r, y) = outline[i + row]
+            let n = if row == 0 { low } else { high }
+            for k in 0..segments + 1 {
+                let (s, c) = (k.to_f32() / segments.to_f32() * std.f32.TAU).sin_cos()
+                points.push(v3(r * c, y, r * s))
+                normals.push(v3(n.x * c, n.y, n.x * s))
+            }
+        }
+        m.push_grid(points, normals, segments)
+    }
+    m
+}
+
+priv fn side_normal(a: (f32, f32), b: (f32, f32)) -> V3 { v3(b.1 - a.1, a.0 - b.0, 0.0).unit() }
+
+/// A smooth band: the outline `(z, y)` pulled along x from `-width / 2` to `width / 2`. For studio
+/// backdrops that curve from table to wall. Normals point to the left of the outline's direction.
+pub fn Mesh.ribbon(outline: [(f32, f32)], width: f32) -> Mesh {
+    let points: Vec<V3> = []
+    let normals: Vec<V3> = []
+    for i in 0..outline.len() {
+        let a = outline[if i > 0 { i - 1 } else { 0 }]
+        let b = outline[if i + 1 < outline.len() { i + 1 } else { i }]
+        let n = v3(0.0, a.0 - b.0, b.1 - a.1).unit()
+        for side in [-0.5f32, 0.5] {
+            points.push(v3(side * width, outline[i].1, outline[i].0))
+            normals.push(n)
+        }
+    }
+    let m = Mesh.empty()
+    m.push_grid(points, normals, 1)
+    m
+}
+
+pub fn Mesh.ball(radius: f32, segments: u32) -> Mesh {
+    let half = segments / 2
+    Mesh.lathe([((i.to_f32() / half.to_f32() * std.f32.PI).sin() * radius, -(i.to_f32() / half.to_f32() * std.f32.PI).cos() * radius) for i in 0..half + 1], segments, 60.0)
+}
+
+pub fn Mesh.placed(m: Mesh, p: Place) -> Mesh {
+    Mesh {
+        points: [v.scaled(p.scale).turned(p.turn).add(p.at) for v in m.points]
+        normals: [n.turned(p.turn) for n in m.normals]
+        faces: m.faces.clone()
+    }
+}
+
+/// The same surface facing the other way: the inside wall of a hollow glass.
+pub fn Mesh.inside_out(m: Mesh) -> Mesh {
+    Mesh { points: m.points.clone(), normals: [n.scaled(-1.0) for n in m.normals], faces: [(f.0, f.2, f.1) for f in m.faces] }
+}

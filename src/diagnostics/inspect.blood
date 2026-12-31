@@ -1,0 +1,98 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub enum Severity { Warning, Error }
+
+@derive(Copy, Eq, Show)
+pub enum IssueKind { TextOverflow, MissingGlyph, TextOffCanvas, OffCanvas, EmptyShape, Blank }
+
+/// Something a person would probably call a mistake. `subject` says what, `detail` how much.
+@derive(Eq, Show)
+pub struct Issue { pub severity: Severity, pub kind: IssueKind, pub subject: str, pub detail: str }
+
+/// Checks the drawing and its rendered result. These rules catch mechanical faults; an empty
+/// list does not mean the design is good.
+pub fn Scene.inspect(s: Scene, rendered: Canvas) -> Vec<Issue> {
+    let out = s.issues.clone()
+    inspect_nodes(mut out, s.nodes, Transform {}, s.frame(), "")
+    if is_uniform(rendered) {
+        out.push(Issue { severity: .Error, kind: .Blank, subject: "image", detail: "every pixel is the same colour" })
+    }
+    out
+}
+
+/// The upright box of every text, picture and shape in scene coordinates, for overlays.
+pub fn Scene.boxes(s: Scene) -> Vec<(str, Rect)> {
+    let out: Vec<(str, Rect)> = []
+    collect_boxes(mut out, s.nodes, Transform {})
+    out
+}
+
+/// A copy of `rendered` with every element's box outlined: text in magenta, the rest in cyan.
+pub fn Scene.overlay(s: Scene, rendered: Canvas) -> Canvas fails { Error } {
+    let marks = Scene.new(s.width, s.height, Fonts.new())?
+    marks.picture(rendered, s.frame())
+    let hairline = Stroke { width: std.f32.max(s.width.to_f32() / 700.0, 1.0) }
+    for b in s.boxes() {
+        let ink = if b.0.starts_with("text") { Color.rgb8(255, 0, 170) } else { Color.rgba8(0, 200, 255, 150) }
+        marks.stroke(Path.rect(b.1), .Solid(ink), hairline)
+    }
+    marks.render()?
+}
+
+priv fn collect_boxes(mut out: Vec<(str, Rect)>, nodes: [Node], t: Transform) {
+    for node in nodes {
+        match node {
+            .Group { layer, children } => collect_boxes(mut out, children, layer.transform.then(t))
+            _ => if node_box(node, t) is .Some(b) { out.push((node_label(node), b)) }
+        }
+    }
+}
+
+priv fn node_box(node: Node, t: Transform) -> Option<Rect> {
+    match node {
+        .Shape { path, .. } | .Text { path, .. } | .Backdrop { path, .. } => flatten(path, t, 0.1).bounds()
+        .Picture { frame, .. } => .Some(t.bounds_of(frame))
+        .Group { .. } => .None
+    }
+}
+
+priv fn node_label(node: Node) -> str {
+    match node {
+        .Shape { .. } => "shape"
+        .Text { label, .. } => "text \"$label\""
+        .Picture { .. } => "picture"
+        .Backdrop { .. } => "backdrop blur"
+        .Group { layer, .. } => layer.name.clone()
+    }
+}
+
+priv fn inspect_nodes(mut out: Vec<Issue>, nodes: [Node], t: Transform, frame: Rect, inside: str) {
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node is .Group { layer, children } {
+            let name = if layer.name.is_empty() { "$inside" } else { "$inside${layer.name} / " }
+            if !layer.bleeds { inspect_nodes(mut out, children, layer.transform.then(t), frame, name) }
+            continue
+        }
+        let subject = "$inside${node_label(node)} #${i + 1}"
+        let .Some(b) = node_box(node, t) else {
+            // Text made only of spaces has no outline and is not a mistake.
+            if !(node is .Text { .. }) { out.push(Issue { severity: .Warning, kind: .EmptyShape, subject, detail: "has no geometry" }) }
+            continue
+        }
+        let place = "box ${b.x.round().to_i32()}, ${b.y.round().to_i32()} to ${b.right().round().to_i32()}, ${b.bottom().round().to_i32()}; canvas ${frame.w.to_u32()} x ${frame.h.to_u32()}"
+        if node is .Text { .. } {
+            if !frame.contains(b) { out.push(Issue { severity: .Error, kind: .TextOffCanvas, subject, detail: place }) }
+        } else if !frame.overlaps(b) {
+            out.push(Issue { severity: .Warning, kind: .OffCanvas, subject, detail: place })
+        }
+    }
+}
+
+priv fn is_uniform(c: Canvas) -> bool {
+    for i in 4..c.px.len() {
+        if (c.px[i] - c.px[i % 4]).abs() > 0.002 { return false }
+    }
+    true
+}

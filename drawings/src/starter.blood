@@ -1,0 +1,13 @@
+namespace drawings.starter
+
+/// Copy this file, rename the namespace, and draw.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1080, 1080, move fonts)?
+    s.background(visual.Paint.of(0xF4F1EA))
+    let _ = s.text("Hello", 90.0, 600.0, visual.TextStyle { size: 220.0, weight: 900, letter_spacing: -0.04 }, visual.Paint.of(0xE2231A))?
+    s
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/starter.png")?
+}

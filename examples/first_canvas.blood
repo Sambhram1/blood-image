@@ -1,0 +1,28 @@
+namespace examples.first_canvas
+
+/// A composition from the only primitive Milestone 1 has: translucent, sub-pixel rectangles.
+pub fn draw() -> visual.Canvas fails { visual.Error } {
+    let c = visual.Canvas.new(1080, 1350)?
+    c.clear(visual.Color.hex("#0B1020")?)
+
+    let palette = ["#F97316", "#FACC15", "#22C55E", "#38BDF8", "#818CF8", "#E879F9"]
+    for i in 0..palette.len() {
+        let t = i.to_f32()
+        let color = visual.Color.hex(palette[i])?
+        c.fill_rect(120.0 + t * 62.5, 180.0 + t * 95.25, 465.5, 420.75, color.faded(0.55))
+    }
+
+    // Hairlines of shrinking width: below one pixel they fade instead of vanishing.
+    let ink = visual.Color.hex("#F8FAFC")?
+    for i in 0..12u64 {
+        let t = i.to_f32()
+        c.fill_rect(120.0, 1160.0 + t * 8.0, 840.0, 3.0 - t * 0.25, ink)
+    }
+    c
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let canvas = draw()?
+    canvas.save("out/first_canvas.png")?
+    std.sys.Stdio.write_out("wrote out/first_canvas.png (${canvas.width()} x ${canvas.height()})\n")?
+}

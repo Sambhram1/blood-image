@@ -1,0 +1,100 @@
+namespace photon
+
+/// A point, a direction, or linear-light RGB. Right-handed: x right, y up, z towards the viewer.
+@derive(Copy, Eq, Show)
+pub struct V3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+@inline
+pub fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+@inline
+pub fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+
+@inline
+pub fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+
+/// Component by component, as light is filtered by a colour.
+@inline
+pub fn V3.mul(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+
+@inline
+pub fn V3.scaled(a: V3, k: f32) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+
+@inline
+pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+pub fn V3.cross(a: V3, b: V3) -> V3 { V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+@inline
+pub fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+
+/// Length 1 in the same direction. The zero vector stays zero.
+@inline
+pub fn V3.unit(a: V3) -> V3 {
+    let n = a.length()
+    if n > 0.0 { a.scaled(1.0 / n) } else { a }
+}
+
+@inline
+pub fn V3.lerp(a: V3, b: V3, t: f32) -> V3 { a.add(b.sub(a).scaled(t)) }
+
+pub fn V3.lowest(a: V3, b: V3) -> V3 { V3 { x: std.f32.min(a.x, b.x), y: std.f32.min(a.y, b.y), z: std.f32.min(a.z, b.z) } }
+
+pub fn V3.highest(a: V3, b: V3) -> V3 { V3 { x: std.f32.max(a.x, b.x), y: std.f32.max(a.y, b.y), z: std.f32.max(a.z, b.z) } }
+
+@inline
+pub fn V3.luma(a: V3) -> f32 { 0.2126 * a.x + 0.7152 * a.y + 0.0722 * a.z }
+
+pub fn V3.is_finite(a: V3) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() }
+
+/// Turned by degrees about x, then y, then z.
+pub fn V3.turned(a: V3, degrees: V3) -> V3 {
+    let k = std.f32.PI / 180.0
+    let (sx, cx) = (degrees.x * k).sin_cos()
+    let (sy, cy) = (degrees.y * k).sin_cos()
+    let (sz, cz) = (degrees.z * k).sin_cos()
+    let p = v3(a.x, a.y * cx - a.z * sx, a.y * sx + a.z * cx)
+    let q = v3(p.x * cy + p.z * sy, p.y, p.z * cy - p.x * sy)
+    v3(q.x * cz - q.y * sz, q.x * sz + q.y * cz, q.z)
+}
+
+/// Linear light from an ordinary sRGB literal: `photon.color(0xD2A85C)`.
+pub fn color(rgb: u32) -> V3 { from_srgb(visual.Color.of(rgb)) }
+
+priv fn from_srgb(c: visual.Color) -> V3 { v3(to_linear(c.r), to_linear(c.g), to_linear(c.b)) }
+
+priv fn to_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
+
+priv fn to_srgb(v: f32) -> f32 { if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 } }
+
+/// Two directions that make a right-handed frame with the unit vector `n`.
+@inline
+priv fn frame_of(n: V3) -> (V3, V3) {
+    let s = if n.z >= 0.0 { 1.0f32 } else { -1.0 }
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    (v3(1.0 + s * n.x * n.x * a, s * b, -s * n.x), v3(b, s + n.y * n.y * a, -n.y))
+}
+
+/// Random numbers for one light path. Equal seeds give equal series on every thread layout.
+@derive(Copy)
+struct Rng { state: u64 }
+
+@overflow(wrap)
+fn Rng.seeded(pixel: u64, sample: u64, seed: u64) -> Rng {
+    let h = pixel * 0x9E3779B97F4A7C15 + sample * 0xD1B54A32D192ED03 + seed * 0x8CB92BA72F3D8DD7 + 1
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    Rng { state: h ^ (h >> 27) }
+}
+
+/// Uniform in 0.0..1.0 (SplitMix64, top 24 bits).
+@inline
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> f32 {
+    r.state = r.state + 0x9E3779B97F4A7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    ((z ^ (z >> 31)) >> 40).to_f32() / 16777216.0
+}

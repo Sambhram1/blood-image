@@ -1,0 +1,142 @@
+namespace visual
+
+/// Largest width or height of a canvas.
+pub const MAX_DIMENSION: u32 = 32768
+
+/// Largest pixel count of a canvas: 8192 x 8192, which takes 1 GiB of `f32` storage.
+pub const MAX_PIXELS: u64 = 67_108_864
+
+/// The CPU drawing surface: RGBA, one `f32` per channel, premultiplied alpha, sRGB-encoded.
+///
+/// `(0, 0)` is the top-left corner of the top-left pixel, x grows right and y grows down.
+/// Pixel `(x, y)` covers the square from `(x, y)` to `(x + 1, y + 1)`. Drawing outside the
+/// canvas is clipped.
+pub struct Canvas {
+    priv width: u32
+    priv height: u32
+    priv px: Vec<f32>
+}
+
+/// A fully transparent canvas.
+pub fn Canvas.new(width: u32, height: u32) -> Canvas fails { Error } {
+    check_size(width, height)?
+    Canvas { width, height, px: Vec.filled(width.to_u64() * height.to_u64() * 4, 0.0) }
+}
+
+priv fn check_size(width: u32, height: u32) fails { Error } {
+    let ok = width > 0 && height > 0 && width <= MAX_DIMENSION && height <= MAX_DIMENSION
+        && width.to_u64() * height.to_u64() <= MAX_PIXELS
+    if !ok { fail .InvalidSize { width, height } }
+}
+
+pub fn Canvas.width(c: Canvas) -> u32 { c.width }
+
+pub fn Canvas.height(c: Canvas) -> u32 { c.height }
+
+/// Replaces every pixel, alpha included.
+pub fn Canvas.clear(mut c: Canvas, color: Color) {
+    let i: u64 = 0
+    while i < c.px.len() {
+        c.px[i] = color.r * color.a
+        c.px[i + 1] = color.g * color.a
+        c.px[i + 2] = color.b * color.a
+        c.px[i + 3] = color.a
+        i += 4
+    }
+}
+
+/// The straight-alpha colour at `(x, y)`, or `.None` outside the canvas.
+pub fn Canvas.pixel(c: Canvas, x: u32, y: u32) -> Option<Color> {
+    if x >= c.width || y >= c.height { return .None }
+    .Some(c.color_at(c.offset(x, y)))
+}
+
+/// Composites `color` over pixel `(x, y)` with source-over, scaled by `coverage` in `0.0..=1.0`.
+pub fn Canvas.blend_pixel(mut c: Canvas, x: u32, y: u32, color: Color, coverage: f32) {
+    if x >= c.width || y >= c.height { return }
+    let i = c.offset(x, y)
+    let a = color.a * unit(coverage)
+    let keep = 1.0 - a
+    c.px[i] = color.r * a + c.px[i] * keep
+    c.px[i + 1] = color.g * a + c.px[i + 1] * keep
+    c.px[i + 2] = color.b * a + c.px[i + 2] * keep
+    c.px[i + 3] = a + c.px[i + 3] * keep
+}
+
+/// Fills an axis-aligned rectangle. Edges that cut through a pixel cover it by the exact
+/// overlapped area, so fractional positions are anti-aliased. Empty or non-finite sizes draw nothing.
+pub fn Canvas.fill_rect(mut c: Canvas, x: f32, y: f32, width: f32, height: f32, color: Color) {
+    let x0 = std.f32.max(x, 0.0)
+    let y0 = std.f32.max(y, 0.0)
+    let x1 = std.f32.min(x + width, c.width.to_f32())
+    let y1 = std.f32.min(y + height, c.height.to_f32())
+    if !(x0 < x1 && y0 < y1) { return }
+    for py in y0.to_u32()..y1.ceil().to_u32() {
+        let cover_y = span_cover(y0, y1, py)
+        for px in x0.to_u32()..x1.ceil().to_u32() {
+            c.blend_pixel(px, py, color, cover_y * span_cover(x0, x1, px))
+        }
+    }
+}
+
+/// How much of the unit interval starting at `cell` lies inside `from..to`.
+priv fn span_cover(from: f32, to: f32, cell: u32) -> f32 {
+    let lo = cell.to_f32()
+    std.f32.max(std.f32.min(to, lo + 1.0) - std.f32.max(from, lo), 0.0)
+}
+
+/// Quantizes to `format`, rounding to nearest. Formats without alpha composite over black;
+/// call `clear` with an opaque background first for any other backdrop.
+pub fn Canvas.to_raster(c: Canvas, format: PixelFormat) -> Raster {
+    let out = std.bytes.Bytes.with_capacity(c.width.to_u64() * c.height.to_u64() * format.bytes_per_pixel())
+    let deep = format.bits() == 16
+    let i: u64 = 0
+    while i < c.px.len() {
+        let color = if format.has_alpha() {
+            c.color_at(i)
+        } else {
+            Color { r: c.px[i], g: c.px[i + 1], b: c.px[i + 2], a: 1.0 }
+        }
+        if format.is_gray() {
+            push_sample(mut out, color.luma(), deep)
+        } else {
+            push_sample(mut out, color.r, deep)
+            push_sample(mut out, color.g, deep)
+            push_sample(mut out, color.b, deep)
+        }
+        if format.has_alpha() { push_sample(mut out, color.a, deep) }
+        i += 4
+    }
+    Raster { width: c.width, height: c.height, format, bytes: std.bytes.Bytes.into_vec(move out) }
+}
+
+priv fn push_sample(mut out: std.bytes.Bytes, v: f32, deep: bool) {
+    if deep {
+        out.push_u16_be((unit(v) * 65535.0 + 0.5).to_u16())
+    } else {
+        out.push_byte((unit(v) * 255.0 + 0.5).to_u8())
+    }
+}
+
+/// Internal: where the four channels of pixel `(x, y)` start.
+pub fn Canvas.offset(c: Canvas, x: u32, y: u32) -> u64 {
+    (y.to_u64() * c.width.to_u64() + x.to_u64()) * 4
+}
+
+/// Undoes premultiplication. A fully transparent pixel has no colour of its own: transparent black.
+priv fn Canvas.color_at(c: Canvas, i: u64) -> Color {
+    let a = c.px[i + 3]
+    if a <= 0.0 { return Color.transparent() }
+    Color { r: unit(c.px[i] / a), g: unit(c.px[i + 1] / a), b: unit(c.px[i + 2] / a), a: unit(a) }
+}
+
+/// Internal: the premultiplied pixel whose channels start at `i`.
+pub fn Canvas.at(c: Canvas, i: u64) -> Pixel { Pixel { r: c.px[i], g: c.px[i + 1], b: c.px[i + 2], a: c.px[i + 3] } }
+
+/// Internal: overwrites the pixel whose channels start at `i`.
+pub fn Canvas.put(mut c: Canvas, i: u64, p: Pixel) {
+    c.px[i] = p.r
+    c.px[i + 1] = p.g
+    c.px[i + 2] = p.b
+    c.px[i + 3] = p.a
+}

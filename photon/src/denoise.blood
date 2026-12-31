@@ -1,0 +1,114 @@
+namespace photon
+
+/// How far to look for similar pixels, and how much of a neighbourhood must agree.
+priv const REACH: i64 = 6
+
+/// Removes grain by averaging pixels that show the same thing. No learned model is involved: a
+/// neighbour counts when its light, compared to the measured noise, and the surface's colour,
+/// direction and distance agree (non-local means over two half images; Rousselle and others, 2012).
+/// `strength` 1 is balanced; 0.5 keeps more grain and texture.
+pub fn Film.denoised(f: Film, strength: f32) -> Film needs { std.tasks.Tasks } {
+    if f.guides.is_empty() || strength <= 0.0 { return f.clone() }
+    let (w, h) = (f.width.to_i64(), f.height.to_i64())
+    // The two half images are independent, so one can judge what the other averages.
+    let a = [compressed(g.half) for g in f.guides]
+    let b = [compressed(f.px[i].scaled(2.0).sub(f.guides[i].half)) for i in 0..f.px.len()]
+    let noise = spread_of(a, b, w, h)
+    let out: Vec<V3> = Vec.filled(f.px.len(), V3 {})
+    std.tasks.par_for_chunks_mut(mut out, f.width.to_u64()) { y, mut row =>
+        for x in 0..row.len() { row[x] = cleaned(f, a, b, noise, x.to_i64(), y.to_i64(), strength) }
+    }
+    Film { width: f.width, height: f.height, px: out, exposure: f.exposure, guides: f.guides.clone() }
+}
+
+/// Squeezes bright values together, so that one bright dot cannot outweigh its surroundings.
+@inline
+priv fn compressed(v: V3) -> V3 {
+    let c = v3(std.f32.max(v.x, 0.0), std.f32.max(v.y, 0.0), std.f32.max(v.z, 0.0))
+    c.scaled(1.0 / (1.0 + c.luma()))
+}
+
+@inline
+priv fn expanded(v: V3) -> V3 { v.scaled(1.0 / std.f32.max(1.0 - v.luma(), 1e-3)) }
+
+/// Noise of every pixel's mean, from how much the half images differ around it.
+priv fn spread_of(a: [V3], b: [V3], w: i64, h: i64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(a.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut out, w.to_u64()) { y, mut row =>
+        for x in 0..row.len() {
+            let sum: f32 = 0.0
+            let n: f32 = 0.0
+            for j in std.num.max(y.to_i64() - 2, 0)..std.num.min(y.to_i64() + 3, h) {
+                for i in std.num.max(x.to_i64() - 2, 0)..std.num.min(x.to_i64() + 3, w) {
+                    let k = (j * w + i).to_u64()
+                    let d = a[k].sub(b[k])
+                    sum += d.dot(d) / 3.0
+                    n += 1.0
+                }
+            }
+            // Each half has twice the variance of the mean of both; the difference has four times.
+            row[x] = sum / n * 0.5
+        }
+    }
+    out
+}
+
+/// Both halves averaged with the weights that the other half gives, then joined.
+priv fn cleaned(f: Film, a: [V3], b: [V3], noise: [f32], x: i64, y: i64, strength: f32) -> V3 {
+    let (w, h) = (f.width.to_i64(), f.height.to_i64())
+    let here = (y * w + x).to_u64()
+    let g = f.guides[here]
+    let (sum_a, sum_b) = (V3 {}, V3 {})
+    let (total_a, total_b) = (0.0f32, 0.0f32)
+    let own = grain(g)
+    for j in std.num.max(y - REACH, 0)..std.num.min(y + REACH + 1, h) {
+        for i in std.num.max(x - REACH, 0)..std.num.min(x + REACH + 1, w) {
+            let there = (j * w + i).to_u64()
+            let q = f.guides[there]
+            let da = g.albedo.sub(q.albedo)
+            let dn = g.normal.sub(q.normal)
+            let dz = (g.depth - q.depth) / (std.f32.max(g.depth, 1e-3) * 0.02)
+            // Differences in colour that its own noise explains do not count.
+            let apart = std.f32.max(da.dot(da) - own - grain(q), 0.0) / 0.0018 + dn.dot(dn) / 0.18 + dz * dz * 0.25
+            if apart > 12.0 { continue }
+            let (la, lb) = patch(a, b, noise, w, h, x, y, i, j)
+            let k = 1.0 / (strength * strength)
+            let wa = (-apart - std.f32.max(la, 0.0) * k).exp()
+            let wb = (-apart - std.f32.max(lb, 0.0) * k).exp()
+            // Weights come from the other half, or noise would confirm itself.
+            sum_a = sum_a.add(a[there].scaled(wb))
+            sum_b = sum_b.add(b[there].scaled(wa))
+            total_a += wb
+            total_b += wa
+        }
+    }
+    expanded(sum_a.scaled(0.5 / total_a).add(sum_b.scaled(0.5 / total_b)))
+}
+
+@inline
+priv fn grain(g: Guide) -> f32 {
+    let d = g.albedo.sub(g.albedo_half)
+    d.dot(d) * 2.0
+}
+
+/// How different the 3 x 3 surroundings of two pixels are in each half, beyond their noise.
+@inline
+priv fn patch(a: [V3], b: [V3], noise: [f32], w: i64, h: i64, x: i64, y: i64, i: i64, j: i64) -> (f32, f32) {
+    let (la, lb, n) = (0.0f32, 0.0f32, 0.0f32)
+    for v in -1..2i64 {
+        for u in -1..2i64 {
+            if x + u < 0 || i + u < 0 || x + u >= w || i + u >= w || y + v < 0 || j + v < 0 || y + v >= h || j + v >= h { continue }
+            let p = ((y + v) * w + x + u).to_u64()
+            let q = ((j + v) * w + i + u).to_u64()
+            let (np, nq) = (noise[p], noise[q])
+            let scale = 1.0 / (1e-7 + 0.5 * (np + nq))
+            let da = a[p].sub(a[q])
+            let db = b[p].sub(b[q])
+            let expected = np + std.f32.min(np, nq)
+            la += (da.dot(da) / 3.0 - expected) * scale
+            lb += (db.dot(db) / 3.0 - expected) * scale
+            n += 1.0
+        }
+    }
+    (la / n, lb / n)
+}

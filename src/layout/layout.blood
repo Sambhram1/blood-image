@@ -1,0 +1,130 @@
+namespace visual
+
+/// Where something sits inside a larger rectangle.
+@derive(Copy, Eq, Show)
+pub enum Anchor { TopLeft, Top, TopRight, Left, Center, Right, BottomLeft, Bottom, BottomRight }
+
+/// How leftover space along an axis is shared out.
+@derive(Copy, Eq, Show)
+pub enum Justify { Start, Center, End, SpaceBetween, SpaceEvenly }
+
+/// Shrinks every side by `by`; a negative value grows. Sizes never go below zero.
+pub fn Rect.inset(r: Rect, by: f32) -> Rect { r.pad(by, by, by, by) }
+
+/// Shrinks each side by its own amount, in CSS order.
+pub fn Rect.pad(r: Rect, top: f32, right: f32, bottom: f32, left: f32) -> Rect {
+    Rect.new(r.x + left, r.y + top, std.f32.max(r.w - left - right, 0.0), std.f32.max(r.h - top - bottom, 0.0))
+}
+
+/// `count` equal columns with `gap` between them.
+pub fn Rect.columns(r: Rect, count: u32, gap: f32) -> Vec<Rect> { r.columns_by([1.0f32 for _ in 0..count], gap) }
+
+pub fn Rect.rows(r: Rect, count: u32, gap: f32) -> Vec<Rect> { r.rows_by([1.0f32 for _ in 0..count], gap) }
+
+/// Columns sharing the width in proportion to `weights`: `[2.0, 1.0]` is two thirds and one third.
+pub fn Rect.columns_by(r: Rect, weights: [f32], gap: f32) -> Vec<Rect> {
+    [Rect.new(r.x + s.0, r.y, s.1, r.h) for s in shares(r.w, weights, gap)]
+}
+
+pub fn Rect.rows_by(r: Rect, weights: [f32], gap: f32) -> Vec<Rect> {
+    [Rect.new(r.x, r.y + s.0, r.w, s.1) for s in shares(r.h, weights, gap)]
+}
+
+/// Cells in reading order: cell `(column, row)` is `row * columns + column`. Join cells with `union`.
+pub fn Rect.grid(r: Rect, columns: u32, rows: u32, gap: f32) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for band in r.rows(rows, gap) {
+        for cell in band.columns(columns, gap) { out.push(cell) }
+    }
+    out
+}
+
+/// Items of fixed widths in a row, spread by `justify`, each as tall as `r`.
+pub fn Rect.row_of(r: Rect, widths: [f32], gap: f32, justify: Justify) -> Vec<Rect> {
+    let offsets = spread(r.w, widths, gap, justify)
+    [Rect.new(r.x + offsets[i], r.y, widths[i], r.h) for i in 0..widths.len()]
+}
+
+/// Items of fixed heights in a column, spread by `justify`, each as wide as `r`.
+pub fn Rect.column_of(r: Rect, heights: [f32], gap: f32, justify: Justify) -> Vec<Rect> {
+    let offsets = spread(r.h, heights, gap, justify)
+    [Rect.new(r.x, r.y + offsets[i], r.w, heights[i]) for i in 0..heights.len()]
+}
+
+/// A `w` by `h` box placed inside `r`.
+pub fn Rect.place(r: Rect, w: f32, h: f32, anchor: Anchor) -> Rect {
+    let fx: f32 = match anchor {
+        .TopLeft | .Left | .BottomLeft => 0.0
+        .Top | .Center | .Bottom => 0.5
+        .TopRight | .Right | .BottomRight => 1.0
+    }
+    let fy: f32 = match anchor {
+        .TopLeft | .Top | .TopRight => 0.0
+        .Left | .Center | .Right => 0.5
+        .BottomLeft | .Bottom | .BottomRight => 1.0
+    }
+    Rect.new(r.x + (r.w - w) * fx, r.y + (r.h - h) * fy, w, h)
+}
+
+/// The largest centred box of `aspect` (width over height) inside `r`.
+pub fn Rect.fit(r: Rect, aspect: f32) -> Rect {
+    let w = std.f32.min(r.w, r.h * aspect)
+    r.place(w, w / aspect, .Center)
+}
+
+/// The smallest centred box of `aspect` that covers `r`, for pictures that crop.
+pub fn Rect.cover(r: Rect, aspect: f32) -> Rect {
+    let w = std.f32.max(r.w, r.h * aspect)
+    r.place(w, w / aspect, .Center)
+}
+
+/// Cuts `size` off the top: `(the cut, what is left)`.
+pub fn Rect.cut_top(r: Rect, size: f32) -> (Rect, Rect) {
+    (Rect.new(r.x, r.y, r.w, size), Rect.new(r.x, r.y + size, r.w, std.f32.max(r.h - size, 0.0)))
+}
+
+pub fn Rect.cut_left(r: Rect, size: f32) -> (Rect, Rect) {
+    (Rect.new(r.x, r.y, size, r.h), Rect.new(r.x + size, r.y, std.f32.max(r.w - size, 0.0), r.h))
+}
+
+/// `(offset, size)` of each weighted share.
+priv fn shares(length: f32, weights: [f32], gap: f32) -> Vec<(f32, f32)> {
+    let total: f32 = 0.0
+    for w in weights { total += w }
+    let free = std.f32.max(length - gap * std.f32.max(weights.len().to_f32() - 1.0, 0.0), 0.0)
+    let at: f32 = 0.0
+    let out: Vec<(f32, f32)> = []
+    for w in weights {
+        let size = if total > 0.0 { free * w / total } else { 0.0 }
+        out.push((at, size))
+        at += size + gap
+    }
+    out
+}
+
+priv fn spread(length: f32, sizes: [f32], gap: f32, justify: Justify) -> Vec<f32> {
+    let n = sizes.len().to_f32()
+    let used: f32 = 0.0
+    for s in sizes { used += s }
+    let free = length - used
+    let packed = free - gap * std.f32.max(n - 1.0, 0.0)
+    let start: f32 = match justify {
+        .Start => 0.0
+        .Center => packed / 2.0
+        .End => packed
+        .SpaceBetween => 0.0
+        .SpaceEvenly => free / (n + 1.0)
+    }
+    let step: f32 = match justify {
+        .Start | .Center | .End => gap
+        .SpaceBetween => if sizes.len() > 1 { free / (n - 1.0) } else { 0.0 }
+        .SpaceEvenly => free / (n + 1.0)
+    }
+    let at = start
+    let out: Vec<f32> = []
+    for s in sizes {
+        out.push(at)
+        at += s + step
+    }
+    out
+}

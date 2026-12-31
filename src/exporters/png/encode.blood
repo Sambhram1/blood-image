@@ -1,0 +1,116 @@
+namespace visual.png
+
+/// Which PNG row filter to apply before compression. `Adaptive` picks per row.
+@derive(Copy, Eq, Show)
+pub enum Filter { None, Sub, Up, Average, Paeth, Adaptive }
+
+/// `level` is the deflate level, `0` (stored) to `9` (smallest).
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub level: u8 = 6
+    pub filter: Filter = .Adaptive
+}
+
+const SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+/// Encodes a non-interlaced PNG tagged as sRGB. Equal inputs give equal bytes.
+pub fn encode(image: visual.Raster) -> Vec<u8> { encode_with(image, Options {}) }
+
+pub fn encode_with(image: visual.Raster, options: Options) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(SIGNATURE)
+
+    let header = std.bytes.Bytes.with_capacity(13)
+    header.push_u32_be(image.width())
+    header.push_u32_be(image.height())
+    header.push_byte(image.format().bits())
+    header.push_byte(color_type(image.format()))
+    header.push_bytes(b"\x00\x00\x00") // deflate, adaptive filtering, no interlace
+    push_chunk(mut out, b"IHDR", header)
+
+    push_chunk(mut out, b"sRGB", b"\x00") // perceptual rendering intent
+    push_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(filter_rows(image, options.filter), options.level))
+    push_chunk(mut out, b"IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn color_type(format: visual.PixelFormat) -> u8 {
+    match format {
+        .Gray8 | .Gray16 => 0
+        .Rgb8 | .Rgb16 => 2
+        .GrayAlpha8 | .GrayAlpha16 => 4
+        .Rgba8 | .Rgba16 => 6
+    }
+}
+
+/// Length, type, body, then the CRC-32 of type and body.
+priv fn push_chunk(mut out: std.bytes.Bytes, kind: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(kind)
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32_from(std.hash.crc32(kind), body))
+}
+
+/// Every row prefixed with its filter tag, ready to compress.
+priv fn filter_rows(image: visual.Raster, filter: Filter) -> Vec<u8> {
+    let stride = image.stride()
+    let bpp = image.format().bytes_per_pixel()
+    let zeros: Vec<u8> = Vec.filled(stride, 0)
+    let out = std.bytes.Bytes.with_capacity((stride + 1) * image.height().to_u64())
+    for y in 0..image.height() {
+        let row = image.row(y)
+        let above = if y == 0 { zeros.view_of() } else { image.row(y - 1) }
+        let tag = match filter {
+            .None => 0u8
+            .Sub => 1
+            .Up => 2
+            .Average => 3
+            .Paeth => 4
+            .Adaptive => cheapest_tag(row, above, bpp)
+        }
+        out.push_byte(tag)
+        for i in 0..stride { out.push_byte(filtered(tag, row, above, i, bpp)) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The PNG specification's heuristic: the filter with the smallest sum of absolute
+/// signed residuals usually compresses best.
+priv fn cheapest_tag(row: [u8], above: [u8], bpp: u64) -> u8 {
+    let best: u8 = 0
+    let best_cost = std.u64.MAX
+    for tag in 0u8..5u8 {
+        let cost: u64 = 0
+        for i in 0..row.len() {
+            let v = filtered(tag, row, above, i, bpp)
+            cost += (if v < 128 { v } else { 0u8.wrapping_sub(v) }).to_u64()
+        }
+        if cost < best_cost {
+            best = tag
+            best_cost = cost
+        }
+    }
+    best
+}
+
+priv fn filtered(tag: u8, row: [u8], above: [u8], i: u64, bpp: u64) -> u8 {
+    let left: u8 = if i >= bpp { row[i - bpp] } else { 0 }
+    let up = above[i]
+    let predicted: u8 = match tag {
+        0 => 0
+        1 => left
+        2 => up
+        3 => ((left.to_u32() + up.to_u32()) / 2).to_u8()
+        _ => paeth(left, up, if i >= bpp { above[i - bpp] } else { 0 })
+    }
+    row[i].wrapping_sub(predicted)
+}
+
+/// Whichever of left, up and upper-left is nearest to `left + up - corner`.
+priv fn paeth(left: u8, up: u8, corner: u8) -> u8 {
+    let p = left.to_i32() + up.to_i32() - corner.to_i32()
+    let to_left = (p - left.to_i32()).abs()
+    let to_up = (p - up.to_i32()).abs()
+    let to_corner = (p - corner.to_i32()).abs()
+    if to_left <= to_up && to_left <= to_corner { left } else if to_up <= to_corner { up } else { corner }
+}

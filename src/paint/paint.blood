@@ -1,0 +1,70 @@
+namespace visual
+
+/// A colour at `at` along a gradient, `0.0..=1.0`.
+@derive(Copy, Eq, Show)
+pub struct Stop { pub at: f32, pub color: Color }
+
+/// The space gradient colours are mixed in. `Srgb` matches CSS. `Oklab` keeps the midpoint of
+/// distant hues bright instead of grey. `Linear` mixes light.
+@derive(Copy, Eq, Show)
+pub enum Mix { Srgb, Linear, Oklab }
+
+/// What fills a shape. Geometry is in the coordinates the shape is drawn in.
+@derive(Eq, Show)
+pub enum Paint {
+    Solid(Color)
+    Linear { from: Point, to: Point, stops: Vec<Stop>, mix: Mix = .Srgb }
+    /// `focus` is the centre of the first stop, `center` and `radius` the circle of the last.
+    Radial { center: Point, radius: f32, focus: Point, stops: Vec<Stop>, mix: Mix = .Srgb }
+    /// Sweeps clockwise from `start` degrees; end on the first colour for a seamless turn.
+    Conic { center: Point, start: f32, stops: Vec<Stop>, mix: Mix = .Srgb }
+    /// The texture's `0.0..=1.0` value looks its colour up in `stops`.
+    Textured { texture: Texture, stops: Vec<Stop>, mix: Mix = .Srgb }
+}
+
+/// Evenly spaced stops.
+pub fn stops(colors: [Color]) -> Vec<Stop> {
+    let last = std.f32.max(colors.len().to_f32() - 1.0, 1.0)
+    [Stop { at: i.to_f32() / last, color: colors[i] } for i in 0..colors.len()]
+}
+
+/// Parses a list of hex colours into evenly spaced stops.
+pub fn hex_stops(colors: [str]) -> Vec<Stop> fails { Error } {
+    let parsed: Vec<Color> = []
+    for c in colors { parsed.push(Color.hex(c)?) }
+    stops(parsed)
+}
+
+/// An opaque solid from a literal: `Paint.of(0x38BDF8)`.
+pub fn Paint.of(rgb: u32) -> Paint { Paint.Solid(Color.of(rgb)) }
+
+pub fn Paint.hex(text: str) -> Paint fails { Error } { Paint.Solid(Color.hex(text)?) }
+
+pub fn Paint.linear(from: Point, to: Point, move stops: Vec<Stop>) -> Paint { Paint.Linear { from, to, stops } }
+
+/// A linear gradient that spans `r` corner to corner at a CSS angle: 0 runs up, 90 runs right.
+pub fn Paint.across(r: Rect, degrees: f32, move stops: Vec<Stop>) -> Paint {
+    let (s, c) = radians(degrees).sin_cos()
+    let reach = (r.w * s.abs() + r.h * c.abs()) / 2.0
+    let step = Point.at(s * reach, -c * reach)
+    Paint.Linear { from: r.center().sub(step), to: r.center().add(step), stops }
+}
+
+pub fn Paint.radial(center: Point, radius: f32, move stops: Vec<Stop>) -> Paint {
+    Paint.Radial { center, radius, focus: center, stops }
+}
+
+pub fn Paint.conic(center: Point, start: f32, move stops: Vec<Stop>) -> Paint { Paint.Conic { center, start, stops } }
+
+pub fn Paint.textured(texture: Texture, move stops: Vec<Stop>) -> Paint { Paint.Textured { texture, stops } }
+
+/// The same gradient or texture, mixed in another space; a solid colour is unchanged.
+pub fn Paint.mixed_in(move p: Paint, space: Mix) -> Paint {
+    match move p {
+        .Solid(c) => Paint.Solid(c)
+        .Linear { from, to, stops, .. } => .Linear { from, to, stops, mix: space }
+        .Radial { center, radius, focus, stops, .. } => .Radial { center, radius, focus, stops, mix: space }
+        .Conic { center, start, stops, .. } => .Conic { center, start, stops, mix: space }
+        .Textured { texture, stops, .. } => .Textured { texture, stops, mix: space }
+    }
+}

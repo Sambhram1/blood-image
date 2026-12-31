@@ -1,0 +1,509 @@
+/// Wildlife photograph: a Bengal tiger resting in tall grass, late in the day.
+/// One unit is one centimetre. The body lies along z with the head in front; x is the tiger's left
+/// and y is up. The head has its own axes, which `Pose` turns against the body.
+namespace scenes.tiger
+
+priv fn p3(x: f32, y: f32, z: f32) -> photon.V3 { photon.v3(x, y, z) }
+
+/// Height of the ground.
+priv const GROUND: f32 = -47.0
+
+priv const EYE: photon.V3 = photon.V3 { x: 4.7, y: 3.9, z: 7.0 }
+
+priv const EYE_R: f32 = 1.75
+
+/// How the head is held: turned towards the camera, tipped down and tilted a little.
+priv const HEAD_TURN: photon.V3 = photon.V3 { x: 5.0, y: 11.0, z: -3.5 }
+
+/// The head's axes, seen from the body.
+@derive(Copy)
+priv struct Pose { x: photon.V3, y: photon.V3, z: photon.V3 }
+
+priv fn Pose.new() -> Pose { Pose { x: p3(1.0, 0.0, 0.0).turned(HEAD_TURN), y: p3(0.0, 1.0, 0.0).turned(HEAD_TURN), z: p3(0.0, 0.0, 1.0).turned(HEAD_TURN) } }
+
+priv fn Pose.out(h: Pose, p: photon.V3) -> photon.V3 { h.x.scaled(p.x).add(h.y.scaled(p.y)).add(h.z.scaled(p.z)) }
+
+priv fn Pose.into(h: Pose, p: photon.V3) -> photon.V3 { p3(p.dot(h.x), p.dot(h.y), p.dot(h.z)) }
+
+/// Skull, muzzle, lids and ears, in the head's axes. Both sides mirror each other here; coat, pose
+/// and light make them differ.
+priv fn head_shape(at: photon.V3) -> f32 {
+    let q = p3(at.x.abs(), at.y, at.z)
+    let d = photon.egg(q, p3(0.0, 3.4, -3.0), p3(10.4, 9.4, 11.5))
+    // Cheeks and jaw.
+    d = photon.melt(d, photon.egg(q, p3(7.2, -1.6, 0.0), p3(5.8, 6.6, 7.0)), 4.0)
+    d = photon.melt(d, photon.egg(q, p3(0.0, -5.6, 4.0), p3(5.4, 3.8, 8.0)), 3.0)
+    // Brow, and the long, broad, almost straight bridge of the nose.
+    d = photon.melt(d, photon.egg(q, p3(4.5, 6.5, 5.0), p3(3.3, 1.7, 3.0)), 2.6)
+    d = photon.melt(d, photon.rod(q, p3(0.0, 6.0, 4.6), p3(0.0, 0.9, 13.0), 3.4, 2.7), 2.4)
+    // Muzzle: deep, square pads and a small chin set back below them.
+    d = photon.melt(d, photon.egg(q, p3(2.85, -2.4, 11.5), p3(4.4, 3.7, 4.7)), 2.4)
+    d = photon.melt(d, photon.egg(q, p3(0.0, -6.3, 10.0), p3(3.2, 2.3, 4.3)), 1.2)
+    // Mouth, falling towards its corners, and the groove below the nose.
+    d = photon.carve(d, photon.rod(q, p3(0.0, -4.7, 16.0), p3(3.4, -5.9, 13.8), 0.3, 0.3), 0.6)
+    d = photon.carve(d, photon.rod(q, p3(3.4, -5.9, 13.8), p3(6.9, -7.3, 7.4), 0.32, 0.12), 0.6)
+    d = photon.carve(d, photon.rod(q, p3(0.0, -1.6, 16.5), p3(0.0, -4.7, 16.0), 0.14, 0.2), 0.45)
+    // Sockets, then lids with an almond opening that slants up and outwards.
+    d = photon.carve(d, photon.egg(q, p3(4.8, 3.8, 9.6), p3(2.7, 1.7, 2.3)), 2.4)
+    let e = q.sub(EYE)
+    let lid = e.length() - (EYE_R + 0.3)
+    let u = e.x * 0.93 + e.y * 0.36
+    let v = e.y * 0.93 - e.x * 0.36
+    let slit = photon.egg(p3(u, v + 0.18, 0.0), photon.V3 {}, p3(1.8, 0.7, 1.0))
+    lid = photon.carve(lid, std.f32.max(slit, -e.z), 0.15)
+    d = photon.melt(d, lid, 0.7)
+    d = photon.carve(d, e.length() - (EYE_R + 0.03), 0.05)
+    // Small ears, thin at the rim, cupped forwards and a little outwards.
+    let r = p3((q.x - 8.3) * 0.94 - (q.z + 4.5) * 0.34, q.y - 11.6, (q.z + 4.5) * 0.94 + (q.x - 8.3) * 0.34)
+    let ear = photon.egg(r, photon.V3 {}, p3(2.75, 3.2, 1.4))
+    ear = photon.carve(ear, photon.egg(r, p3(0.0, 0.3, 1.7), p3(2.3, 2.65, 2.05)), 0.4)
+    photon.melt(d, ear, 1.8)
+}
+
+/// Neck, trunk, folded legs, paws and tail, in the body's axes.
+priv fn trunk_shape(at: photon.V3) -> f32 {
+    let q = p3(at.x.abs(), at.y, at.z)
+    let d = photon.rod(q, p3(0.0, -2.0, -9.0), p3(0.0, -15.0, -36.0), 11.0, 17.0)
+    d = photon.melt(d, photon.egg(q, p3(0.0, -25.0, -44.0), p3(19.0, 22.0, 26.0)), 8.0)
+    // The shoulder blades stand above the back of a lying cat.
+    d = photon.melt(d, photon.egg(q, p3(11.0, -17.0, -45.0), p3(7.0, 15.5, 14.0)), 9.0)
+    d = photon.melt(d, photon.egg(q, p3(0.0, -24.0, -84.0), p3(20.5, 21.5, 40.0)), 12.0)
+    d = photon.melt(d, photon.egg(q, p3(0.0, -25.0, -126.0), p3(18.5, 20.5, 30.0)), 12.0)
+    // Haunch, folded shank and hind paw.
+    d = photon.melt(d, photon.egg(q, p3(17.0, -28.0, -128.0), p3(9.5, 18.0, 23.0)), 6.0)
+    d = photon.melt(d, photon.rod(q, p3(24.0, -41.5, -138.0), p3(25.0, -42.5, -102.0), 5.0, 4.6), 4.0)
+    d = photon.melt(d, photon.egg(q, p3(25.5, -43.0, -96.0), p3(5.6, 4.4, 8.5)), 3.0)
+    // Upper arm to the elbow, forearm along the ground, heavy paw. The right one reaches further.
+    let reach = if at.x < 0.0 { 5.0f32 } else { 0.0 }
+    d = photon.melt(d, photon.rod(q, p3(14.0, -24.0, -40.0), p3(16.0, -38.0, -42.0), 9.5, 8.0), 6.0)
+    d = photon.melt(d, photon.rod(q, p3(16.0, -39.5, -42.0), p3(12.5, -41.5, 2.0 + reach), 7.4, 5.6), 5.0)
+    let paw = p3(q.x - 12.0, q.y, q.z - reach)
+    d = photon.melt(d, photon.egg(paw, p3(0.0, -42.4, 8.0), p3(6.9, 5.0, 8.5)), 3.0)
+    for i in 0..4u32 {
+        let k = i.to_f32() - 1.5
+        d = photon.melt(d, photon.egg(paw, p3(k * 3.4, -43.4 + (1.5 - k.abs()) * 0.5, 14.6 - k.abs() * 1.5), p3(2.1, 3.4, 4.3)), 0.9)
+    }
+    // Tail, curled round the haunch on the side we see.
+    let tail = std.f32.min(photon.rod(at, p3(2.0, -34.0, -150.0), p3(24.0, -42.0, -168.0), 4.4, 3.9), photon.rod(at, p3(24.0, -42.0, -168.0), p3(43.0, -43.0, -146.0), 3.9, 3.6))
+    tail = std.f32.min(tail, photon.rod(at, p3(43.0, -43.0, -146.0), p3(45.0, -43.0, -112.0), 3.6, 3.0))
+    photon.melt(d, tail, 4.0)
+}
+
+/// The whole skin, asked either in the head's axes or in the body's.
+@derive(Copy)
+priv struct Hide { pose: Pose, in_head: bool }
+
+impl photon.Form for Hide {
+    fn distance(form: Hide, p: photon.V3) -> f32 {
+        let (h, b) = if form.in_head { (p, form.pose.out(p)) } else { (form.pose.into(p), p) }
+        photon.melt(head_shape(h), trunk_shape(b), 5.0)
+    }
+}
+
+@derive(Copy)
+priv struct Nose {}
+
+impl photon.Form for Nose { fn distance(form: Nose, p: photon.V3) -> f32 { nose_shape(p) } }
+
+/// The bare nose: wide at the top, notched, with comma-shaped nostrils.
+priv fn nose_shape(at: photon.V3) -> f32 {
+    let q = p3(at.x.abs() / 1.25, at.y, at.z)
+    let d = photon.egg(q, p3(0.0, -0.3, 14.7), p3(2.0, 1.25, 1.7))
+    d = photon.melt(d, photon.egg(q, p3(1.45, -0.35, 14.5), p3(1.1, 0.95, 1.4)), 0.5)
+    d = photon.melt(d, photon.egg(q, p3(0.0, -1.4, 14.9), p3(0.75, 0.8, 1.2)), 0.6)
+    d = photon.carve(d, photon.rod(q, p3(0.85, -0.55, 16.4), p3(1.75, -0.25, 15.7), 0.36, 0.2), 0.25)
+    d = photon.carve(d, photon.rod(q, p3(1.75, -0.3, 15.8), p3(2.5, -0.85, 15.0), 0.2, 0.08), 0.2)
+    photon.carve(d, photon.rod(q, p3(0.0, -0.4, 16.55), p3(0.0, -2.2, 16.2), 0.09, 0.09), 0.25)
+}
+
+priv fn ramp(from: f32, to: f32, v: f32) -> f32 {
+    let t = std.f32.clamp((v - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 1 within `inner` of the ellipse centre-to-edge distance, falling to 0 at 1.
+priv fn spot(p: photon.V3, x: f32, y: f32, rx: f32, ry: f32, inner: f32) -> f32 {
+    let u = (p.x - x) / rx
+    let v = (p.y - y) / ry
+    1.0 - ramp(inner, 1.0, (u * u + v * v).sqrt())
+}
+
+/// 1 on lines at whole numbers of `t`, each `width` wide as a share of the spacing.
+priv fn band(t: f32, width: f32) -> f32 {
+    let off = (t - (t + 0.5).floor()).abs() * 2.0
+    1.0 - ramp(width - 0.12, width + 0.12, off)
+}
+
+/// How black the face is, 0 to 1, in the head's axes. Each region has its own flow: arches over the
+/// brow, fine lines between the eyes, arcs around the cheeks. The noise is not mirrored, so the
+/// two sides differ.
+priv fn face_stripes(p: photon.V3) -> f32 {
+    let q = p3(p.x.abs(), p.y, p.z)
+    let bend = photon.cloud(p, 5.0, 11)
+    let fine = photon.cloud(p, 1.6, 12)
+    let gaps = photon.cloud(p, 3.4, 13)
+    let arch = (p.y - q.x * q.x * 0.035 + q.x * 0.1 + bend * 1.3 + fine * 0.35) / 1.75
+    let brow = band(arch, 0.36 + gaps * 0.2) * ramp(7.6, 8.8, p.y + q.x * 0.1) * (1.0 - ramp(7.2, 8.8, q.x)) * ramp(-0.55, -0.2, gaps + q.x * 0.12)
+    let line = band((q.x + bend * 0.6) / 1.1 - 0.45, 0.2 + gaps * 0.14) * ramp(5.4, 6.8, p.y) * (1.0 - ramp(8.0, 9.4, p.y)) * (1.0 - ramp(2.4, 3.4, q.x))
+    let around = p3(q.x, (p.y + 1.5) * 0.8, 0.0).length() + (6.0 - p.z) * 0.34
+    let cheek = band((around + bend * 1.5 + fine * 0.4) / 2.7, 0.44 + gaps * 0.22) * ramp(9.8, 11.0, around) * (1.0 - ramp(5.2, 7.0, p.y)) * ramp(-0.42, -0.1, gaps + 0.25)
+    let e = q.sub(EYE)
+    let u = e.x * 0.93 + e.y * 0.36
+    let v = e.y * 0.93 - e.x * 0.36
+    let rim = (1.0 - ramp(0.8, 1.2, p3(u / 2.25, (v + 0.14) / 1.12, 0.0).length())) * ramp(4.0, 6.0, p.z)
+    let front = p3(q.x, q.y, 0.0)
+    let tear = (1.0 - ramp(0.1, 0.42, photon.rod(front, p3(3.3, 3.1, 0.0), p3(2.8, 2.1, 0.0), 0.12, 0.0))) * ramp(5.0, 7.0, p.z) * 0.45
+    // The lips' dark edge and the rows of dots from which the whiskers grow.
+    let lip = std.f32.min(photon.rod(front, p3(0.0, -4.7, 0.0), p3(3.4, -5.9, 0.0), 0.0, 0.0), std.f32.min(photon.rod(front, p3(3.4, -5.9, 0.0), p3(6.4, -7.1, 0.0), 0.0, 0.0), photon.rod(front, p3(0.0, -1.6, 0.0), p3(0.0, -3.6, 0.0), 0.0, 0.0)))
+    let mouth = (1.0 - ramp(0.04, 0.3, lip + fine * 0.1)) * ramp(6.0, 9.0, p.z) * 0.85
+    let dots = band((p.y + 1.6 + (q.x - 4.0) * 0.14) / 0.95, 0.16) * band((q.x + fine * 0.3) / 1.05, 0.2) * ramp(2.4, 3.0, q.x) * (1.0 - ramp(5.8, 6.6, q.x)) * ramp(-4.8, -4.3, p.y) * (1.0 - ramp(-1.2, -0.8, p.y)) * ramp(8.0, 9.5, p.z)
+    // The backs and rims of the ears.
+    let ear = ramp(8.6, 10.2, p.y) * ramp(5.4, 6.4, q.x) * (1.0 - ramp(-5.4, -4.6, p.z + (q.x - 8.3) * 0.36))
+    std.f32.max(std.f32.max(std.f32.max(brow, line), cheek * ramp(-9.0, -6.0, p.z)), std.f32.max(std.f32.max(rim, tear), std.f32.max(ear, std.f32.max(mouth, dots * 0.8))))
+}
+
+/// How black the body is, in the body's axes. The stripes run around the trunk, wide at the spine
+/// and tapering towards the belly; wide ones open into loops. Legs and tail carry rings.
+priv fn body_stripes(p: photon.V3) -> f32 {
+    // Noise stretched downwards bends whole stripes instead of breaking them into spots.
+    let tall = p3(p.x * 0.6, p.y * 0.42, p.z)
+    let sway = photon.cloud(tall, 13.0, 61)
+    let bend = photon.cloud(tall, 5.0, 62)
+    let gaps = photon.cloud(p3(p.x * 0.5, p.y * 0.5, p.z), 9.0, 63)
+    let low = ramp(-10.0, -40.0, p.y)
+    let along = p.z + low * 5.0 + sway * 5.5 + bend * 1.3
+    let width = 0.37 + gaps * 0.3 - low * 0.16
+    let t = along / 7.6
+    let off = (t - (t + 0.5).floor()).abs() * 2.0
+    let solid = 1.0 - ramp(width - 0.1, width + 0.1, off)
+    let core = (1.0 - ramp(width * 0.45 - 0.08, width * 0.45 + 0.06, off)) * ramp(0.05, 0.3, photon.cloud(p3(p.x, p.y * 0.6, p.z), 12.0, 64))
+    let trunk = solid * (1.0 - core) * ramp(-0.62, -0.3, gaps + 0.12)
+    // The outside of the foreleg is nearly plain; bars sit on the upper arm and the inside.
+    let fore = ramp(-34.0, -38.0, p.y) * ramp(-34.0, -26.0, p.z)
+    let bars = band((p.z + bend * 2.0) / 6.5, 0.22 + gaps * 0.2) * ramp(0.0, 0.3, photon.cloud(p, 7.0, 65) + 0.12) * (1.0 - ramp(-4.0, 4.0, p.z))
+    let tail = ramp(30.0, 34.0, p.x) * ramp(-37.0, -40.0, p.y)
+    let rings = band(p.z / 6.0, 0.5)
+    let body = trunk * (1.0 - fore) + bars * fore
+    body * (1.0 - tail) + rings * tail
+}
+
+/// How white the face is.
+priv fn face_white(p: photon.V3) -> f32 {
+    let q = p3(p.x.abs(), p.y + photon.cloud(p, 3.0, 21) * 0.8, p.z)
+    let over_eye = spot(q, 5.2, 6.5, 3.8, 2.3, 0.1) * ramp(2.0, 4.0, p.z) * 0.85
+    let under_eye = spot(q, 5.9, 1.6, 2.7, 1.5, 0.3) * 0.8
+    let muzzle = spot(q, 3.3, -2.9, 4.4, 3.4, 0.74) * ramp(6.0, 8.5, p.z)
+    let below = 1.0 - ramp(-5.4, -3.2, q.y + std.f32.max(q.x - 7.0, 0.0) * 0.1)
+    let ruff = ramp(8.0, 10.5, q.x) * (1.0 - ramp(0.5, 4.5, q.y)) * 0.8
+    let ear = spot(q, 8.3, 11.4, 2.5, 3.0, 0.5) * ramp(-4.8, -4.0, p.z + (q.x - 8.3) * 0.36)
+    std.f32.max(std.f32.max(std.f32.max(over_eye, under_eye), std.f32.max(muzzle, below)), std.f32.max(ruff, ear))
+}
+
+/// Belly, chest, the insides of the legs and the toes are white.
+priv fn body_white(p: photon.V3) -> f32 {
+    let q = p3(p.x.abs(), p.y + photon.cloud(p, 6.0, 22) * 2.0, p.z)
+    let chest = (1.0 - ramp(8.0, 13.0, q.x)) * ramp(-14.0, -20.0, q.y) * ramp(-46.0, -34.0, p.z)
+    let belly = ramp(-34.0, -40.0, q.y) * (1.0 - ramp(-48.0, -42.0, p.z)) * ramp(20.0, 12.0, (p.z + 86.0).abs() * 0.3) * (1.0 - ramp(21.0, 23.0, q.x))
+    let inside = ramp(12.5, 9.5, q.x) * ramp(-34.0, -38.0, q.y) * ramp(-40.0, -30.0, p.z)
+    let toes = ramp(9.0, 16.0, p.z) * ramp(-37.0, -41.0, q.y) * 0.7
+    std.f32.max(std.f32.max(chest, belly), std.f32.max(inside, toes))
+}
+
+/// Length of the coat in centimetres: velvet on the nose, a ruff at the cheeks.
+priv fn face_length(p: photon.V3) -> f32 {
+    let x = p.x.abs()
+    let v = 0.5 + 0.9 * ramp(12.0, 4.0, p.z) + 0.9 * ramp(3.0, -5.0, p.z)
+    v += 2.4 * ramp(7.5, 11.0, x) * (1.0 - ramp(0.0, 6.0, p.y)) + 1.3 * ramp(-6.0, -9.0, p.y)
+    let e = p3(x, p.y, p.z).sub(EYE)
+    v = v * (0.26 + 0.74 * ramp(1.9, 3.6, e.length()))
+    if p.y > 9.2 && x > 5.4 { v = if p.z + (x - 8.3) * 0.36 > -4.6 { 2.0 } else { 0.9 } }
+    v * (0.4 + 0.6 * ramp(14.9, 13.0, p.z))
+}
+
+priv fn body_length(p: photon.V3) -> f32 {
+    let leg = ramp(-35.0, -39.0, p.y) * ramp(-34.0, -24.0, p.z)
+    let belly = ramp(-36.0, -42.0, p.y) * (1.0 - leg)
+    let neck = ramp(-46.0, -24.0, p.z) * (1.0 - leg)
+    let v = 2.3 + belly * 2.2 + neck * 1.8 - leg * 1.0
+    v * (1.0 - 0.45 * ramp(4.0, 14.0, p.z))
+}
+
+/// The way hair lies on the face: back from the nose, out over the cheeks, down on the chin.
+priv fn face_flow(p: photon.V3) -> photon.V3 {
+    let flow = p3(p.x * 1.15, (p.y - 0.5) * 0.9, p.z * 0.35 - 7.5)
+    if p.y < -4.0 { flow = flow.add(p3(0.0, (p.y + 4.0) * 0.9, 1.5)) }
+    // Long tufts inside the ears point up and inwards.
+    if p.y > 8.8 && p.x.abs() > 5.4 { flow = p3(p.x * -0.25, 7.0, 3.0) }
+    flow.add(p3(photon.cloud(p, 4.0, 31), photon.cloud(p, 4.0, 32), photon.cloud(p, 4.0, 33)).scaled(2.6))
+}
+
+/// On the body it runs back and down, and along the forelegs towards the paws.
+priv fn body_flow(p: photon.V3) -> photon.V3 {
+    let leg = ramp(-34.0, -38.0, p.y) * ramp(-38.0, -28.0, p.z)
+    let back = p3(p.x * 0.02, -0.55, -1.0)
+    back.lerp(p3(0.0, -0.35, 1.0), leg).add(p3(photon.cloud(p, 12.0, 34), photon.cloud(p, 12.0, 35), photon.cloud(p, 12.0, 36)).scaled(0.35))
+}
+
+/// An even random number for hair `i`; `lane` separates its uses.
+@overflow(wrap)
+priv fn chance(i: u64, lane: u64) -> f32 {
+    let z = i * 0x9E3779B97F4A7C15 + lane * 0xD1B54A32D192ED03 + 77
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    ((z ^ (z >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+/// Where the seam between the two grooms lies, in the head's axes.
+priv fn on_head(p: photon.V3) -> bool { p.z > -9.5 && p.y > -10.5 }
+
+/// Plants hairs evenly over the skin that the camera can see, denser where they are short. In
+/// `skin`'s own axes when `face` is set.
+priv fn groom(mut w: photon.World, skin: photon.Mesh, pose: Pose, face: bool, cover: f32, eye: photon.V3) {
+    let orange = photon.color(0xF2B565)
+    let deep = photon.color(0xDE9444)
+    let cream = photon.color(0xF8F3EA)
+    let black = photon.color(0x1A1411)
+    let thickness = if face { 0.016f32 } else { 0.026 }
+    let id: u64 = if face { 0 } else { 0x100000000 }
+    let owed: f32 = 0.0
+    for f in skin.faces {
+        let a = skin.points[f.0.to_u64()]
+        let e1 = skin.points[f.1.to_u64()].sub(a)
+        let e2 = skin.points[f.2.to_u64()].sub(a)
+        let n0 = skin.normals[f.0.to_u64()]
+        let (h, b) = if face { (a, pose.out(a)) } else { (pose.into(a), a) }
+        if on_head(h) != face { continue }
+        let seen_n = if face { pose.out(n0) } else { n0 }
+        if seen_n.dot(eye.sub(b).unit()) < -0.35 || b.y < GROUND { continue }
+        if face {
+            let q = p3(a.x.abs(), a.y, a.z)
+            // Bare skin: nose, and the eyelids' edges.
+            if nose_shape(a) < 0.07 || q.sub(EYE).length() < EYE_R + 0.22 { continue }
+        }
+        let length = if face { face_length(a) } else { body_length(a) }
+        owed += e1.cross(e2).length() * 0.5 * cover / (length * thickness * 2.0)
+        while owed >= 1.0 {
+            owed -= 1.0
+            id += 1
+            let u = chance(id, 1)
+            let v = chance(id, 2)
+            if u + v > 1.0 { u = 1.0 - u; v = 1.0 - v }
+            let root = a.add(e1.scaled(u)).add(e2.scaled(v))
+            let n = n0.lerp(skin.normals[f.1.to_u64()], u).lerp(skin.normals[f.2.to_u64()], v).unit()
+            // One hair in six is a guard hair: longer, coarser, standing off a little more.
+            let guard = chance(id, 3) < 0.16
+            let long = length * (0.6 + 0.55 * chance(id, 4)) * (if guard { 1.3f32 } else { 1.0 })
+            // Neighbours lean together into small locks.
+            let size = if face { 0.9f32 } else { 2.2 }
+            let lock = p3(photon.cloud(root, size, 41), photon.cloud(root, size, 42), photon.cloud(root, size, 43)).scaled(0.55)
+            let stray = p3(chance(id, 5) - 0.5, chance(id, 6) - 0.5, chance(id, 7) - 0.5).scaled(0.4)
+            let flow = (if face { face_flow(root) } else { body_flow(root) })
+            let along = flow.sub(n.scaled(flow.dot(n))).unit().add(lock).add(stray).unit()
+            let lift = (if guard { 0.36f32 } else { 0.22 }) + 0.15 * chance(id, 8) + (if face { 0.5 * (1.0 - ramp(2.4, 4.6, p3(root.x.abs(), root.y, root.z).sub(EYE).length())) } else { 0.0 })
+            let first = along.add(n.scaled(lift)).unit()
+            let last = along.add(n.scaled(lift * 0.25)).add(p3(0.0, -0.2, 0.0)).unit()
+            let step = long / 3.0
+            let p1 = root.add(first.scaled(step))
+            let p2 = p1.add(first.lerp(last, 0.6).unit().scaled(step))
+            let end = p2.add(last.scaled(step))
+            let tone = 0.76 + 0.42 * chance(id, 9)
+            let (pale, dark) = if face { (face_white(root), face_stripes(root)) } else { (body_white(root), body_stripes(root)) }
+            let warm = std.f32.clamp(0.4 + photon.cloud(root, if face { 6.0 } else { 20.0 }, 51) * 0.6 + (if face { 0.0 } else { ramp(-24.0, -8.0, root.y) * 0.4 }), 0.0, 1.0)
+            let coat = orange.lerp(deep, warm).lerp(cream, pale).scaled(tone)
+            // Each hair is black or not; only at the edges of a stripe do both kinds mix.
+            let inked = dark > 0.12 + 0.76 * chance(id, 10)
+            let shade = if inked { black.scaled(tone) } else { coat }
+            let thick = thickness * (if guard { 1.35f32 } else { 1.0 }) * (0.8 + 0.4 * chance(id, 11))
+            let points = [root.sub(n.scaled(0.03)), p1, p2, end]
+            if face { for i in 0..4u64 { points[i] = pose.out(points[i]) } }
+            w.hair(points, thick, thick * 0.22, shade.scaled(0.72), shade.lerp(cream, if inked { 0.0 } else { 0.12 }))
+        }
+    }
+}
+
+/// Stiff white whiskers in rows on each pad, and a few over the eyes.
+priv fn whiskers(mut w: photon.World, pose: Pose) {
+    let pale = p3(0.86, 0.84, 0.8)
+    for i in 0..58u64 {
+        let side = if i % 2 == 0 { 1.0f32 } else { -1.0 }
+        let brow = i >= 48
+        let row = ((i / 2) % 4).to_f32()
+        let back = chance(i, 91)
+        let from = if brow { p3(side * (4.2 + back * 1.6), 7.2 + chance(i, 92) * 0.7, 7.4) } else { p3(side * (3.6 + back * 2.3), -1.6 - row * 0.85, 14.4 - back * 2.2) }
+        let reach = if brow { 4.0 + back * 3.0 } else { 7.0 + chance(i, 93) * 9.0 }
+        let out = if brow { p3(side * 0.6, 0.9, 0.2) } else { p3(side, 0.12 - row * 0.15 + (chance(i, 94) - 0.5) * 0.3, 0.1 + (chance(i, 95) - 0.5) * 0.5) }
+        let points: Vec<photon.V3> = []
+        for k in 0..8u32 {
+            let t = k.to_f32() / 7.0
+            points.push(pose.out(from.add(out.unit().scaled(reach * t)).add(p3(0.0, -0.18 * reach * t * t, -0.2 * reach * t * t))))
+        }
+        w.hair(points, 0.034, 0.006, pale, pale)
+    }
+}
+
+/// The iris, drawn by the 2D engine: amber fibres, a dark outer ring and a round pupil.
+priv fn iris(move fonts: visual.Fonts) -> visual.Canvas fails { visual.Error } {
+    let s = visual.Scene.new(512, 512, fonts)?
+    s.fill(visual.Path.rect(visual.Rect.new(0.0, 0.0, 512.0, 512.0)), visual.Paint.hex("#0E0906")?)
+    let c = visual.Point { x: 256.0, y: 256.0 }
+    s.fill(visual.Path.ellipse(256.0, 256.0, 206.0, 206.0), visual.Paint.Radial { center: c, radius: 206.0, focus: c, stops: visual.hex_stops(["#A67C30", "#B08234", "#8A5C1E", "#472B0E", "#150C05"])?, mix: .Oklab })
+    for i in 0..420u64 {
+        let turn = chance(i, 201) * std.f32.TAU
+        let (sn, cs) = turn.sin_cos()
+        let from = 66.0 + chance(i, 202) * 60.0
+        let to = from + 30.0 + chance(i, 203) * 90.0
+        let line = visual.Path.new()
+        line.move_to(256.0 + cs * from, 256.0 + sn * from)
+        line.line_to(256.0 + cs * std.f32.min(to, 196.0), 256.0 + sn * std.f32.min(to, 196.0))
+        s.stroke(line, visual.Paint.hex(if chance(i, 204) < 0.5 { "#D9B4664D" } else { "#5B350F66" })?, visual.Stroke { width: 1.5 + chance(i, 205) * 2.0 })
+    }
+    s.fill(visual.Path.ellipse(256.0, 256.0, 66.0, 66.0), visual.Paint.hex("#030202")?)
+    s.render()?
+}
+
+/// Adds one grass blade or leaf: a strip through `points`, `width` wide in the middle.
+priv fn strip(mut m: photon.Mesh, points: [photon.V3], side: photon.V3, width: f32) {
+    let base = m.points.len().to_u32()
+    let last = (points.len() - 1).to_f32()
+    for i in 0..points.len() {
+        let t = i.to_f32() / last
+        let along = points[if i + 1 < points.len() { i + 1 } else { i }].sub(points[if i > 0 { i - 1 } else { 0 }]).unit()
+        let n = side.cross(along).unit()
+        let half = width * 0.5 * (1.0 - t * t * t) * (0.55 + 0.45 * std.f32.min(t * 5.0, 1.0)) + 0.01
+        m.points.push(points[i].sub(side.scaled(half)))
+        m.points.push(points[i].add(side.scaled(half)))
+        m.normals.push(n)
+        m.normals.push(n)
+    }
+    for i in 0..(points.len() - 1).to_u32() {
+        let a = base + i * 2
+        m.faces.push((a, a + 1, a + 3))
+        m.faces.push((a, a + 3, a + 2))
+    }
+}
+
+/// Grass around and behind the tiger, thinned where it would hide the face or grow through the body.
+priv fn meadow(mut w: photon.World, hide: Hide, eye: photon.V3) {
+    let kinds = [w.material(photon.Material { base: .Mottled { a: photon.color(a), b: photon.color(b), scale: 14.0 }, roughness: 0.45, thin: 0.42 }) for (a, b) in [(0x6F8A33u32, 0x4C6B22u32), (0x9BA24A, 0x74852F), (0xC9B06A, 0xA08646), (0x55752B, 0x3C5520)]]
+    let blades = [photon.Mesh.empty() for _ in 0..4u32]
+    let toward = p3(eye.x, 0.0, eye.z).unit()
+    let across = p3(toward.z, 0.0, -toward.x)
+    for i in 0..74000u64 {
+        // Distance grows with the square, so near ground gets most blades.
+        let far = chance(i, 401)
+        let depth = 190.0 - far * far * 1300.0 - far * 210.0
+        let wide = 95.0 + (190.0 - depth) * 0.16
+        let foot = toward.scaled(depth).add(across.scaled((chance(i, 402) - 0.5) * 2.0 * wide)).add(p3(20.0, GROUND, -50.0))
+        let clump = photon.cloud(foot, 26.0, 71)
+        if clump < -0.35 && chance(i, 403) < 0.6 { continue }
+        let gap = hide.distance(foot.add(p3(0.0, 5.0, 0.0)))
+        if gap < 2.5 { continue }
+        let tall = 14.0 + chance(i, 404) * 26.0 + ramp(-40.0, -330.0, depth) * 34.0 + std.f32.max(clump, 0.0) * 14.0
+        // Trampled where the tiger lies, and low between it and the camera.
+        tall = tall * (0.35 + 0.65 * ramp(2.0, 26.0, gap))
+        if depth > -5.0 { tall = std.f32.min(tall, 4.0 + 7.0 * chance(i, 405) + 7.0 * std.f32.max(clump, 0.0)) }
+        let turn = chance(i, 406) * std.f32.TAU
+        let (s, c) = turn.sin_cos()
+        let lean = p3(c, 0.0, s).scaled(tall * (0.15 + 0.6 * chance(i, 407) * chance(i, 407)))
+        let points: Vec<photon.V3> = []
+        for k in 0..6u32 {
+            let t = k.to_f32() / 5.0
+            points.push(foot.add(p3(0.0, tall * (t - t * t * 0.18), 0.0)).add(lean.scaled(t * t)))
+        }
+        let kind = if chance(i, 408) < 0.24 { 2u64 } else { (chance(i, 409) * 2.0).to_u64() + (if chance(i, 410) < 0.3 { 1 } else { 0 }) }
+        strip(mut blades[if kind == 2 && chance(i, 411) < 0.4 { 3 } else { kind }], points, p3(-s, 0.0, c), 0.45 + chance(i, 412) * 0.55)
+    }
+    for k in 0..4u64 { w.add("grass", blades[k], kinds[k], photon.Place {}) }
+    let soil = w.material(photon.Material { base: .Mottled { a: photon.color(0x5A4A30), b: photon.color(0x3C3A1E), scale: 9.0 }, roughness: 0.95, bump: 0.5, bump_scale: 3.0 })
+    w.add("ground", photon.Mesh.quad(p3(-4000.0, GROUND, 1500.0), p3(8000.0, 0.0, 0.0), p3(0.0, 0.0, -6000.0)), soil, photon.Place {})
+}
+
+/// Trees and bushes far behind, which the lens turns into soft shapes and discs of light, and a
+/// branch above that breaks the sun into patches.
+priv fn forest(mut w: photon.World, eye: photon.V3, sun: photon.V3) {
+    let toward = p3(eye.x, 0.0, eye.z).unit()
+    let across = p3(toward.z, 0.0, -toward.x)
+    let bark = w.material(photon.Material { base: .Mottled { a: photon.color(0x5B4A38), b: photon.color(0x2E261C), scale: 14.0 }, roughness: 0.95 })
+    for i in 0..26u64 {
+        let foot = toward.scaled(-900.0 - chance(i, 501) * 1500.0).add(across.scaled((chance(i, 502) - 0.5) * 900.0)).add(p3(0.0, GROUND, 0.0))
+        let r = 9.0 + chance(i, 503) * 20.0
+        w.add("trunk", photon.Mesh.lathe([(r * 1.3, 0.0), (r, 60.0), (r * 0.85, 700.0)], 16, 60.0), bark, photon.Place { at: foot, turn: p3(0.0, 0.0, (chance(i, 504) - 0.5) * 9.0) })
+    }
+    let kinds = [w.material(photon.Material { base: .Plain(photon.color(c)), roughness: 0.4, thin: 0.45 }) for c in [0x5E7F2Cu32, 0x86953A, 0x3E5B22, 0xB3A048]]
+    let leaves = [photon.Mesh.empty() for _ in 0..4u32]
+    for i in 0..46000u64 {
+        let far = chance(i, 511)
+        let high = chance(i, 512)
+        let at = toward.scaled(-1000.0 - far * 1700.0).add(across.scaled((chance(i, 513) - 0.5) * 1100.0)).add(p3(0.0, GROUND + high * high * 460.0, 0.0))
+        if photon.cloud(at, 150.0, 72) < -0.3 + high * 0.3 { continue }
+        let along = p3(chance(i, 514) - 0.5, chance(i, 515) - 0.7, chance(i, 516) - 0.5).unit()
+        let side = along.cross(p3(chance(i, 517) - 0.5, chance(i, 518) + 0.2, chance(i, 519) - 0.5)).unit()
+        let size = 9.0 + chance(i, 520) * 12.0
+        strip(mut leaves[(chance(i, 521) * 3.99).to_u64()], [at, at.add(along.scaled(size * 0.4)), at.add(along.scaled(size))], side, size * 0.42)
+    }
+    // The branch between the sun and the tiger.
+    let (x, y) = (sun.cross(p3(0.0, 1.0, 0.0)).unit(), sun.cross(p3(0.0, 1.0, 0.0)).unit().cross(sun))
+    for i in 0..900u64 {
+        let place = p3((chance(i, 531) - 0.5) * 420.0, (chance(i, 532) - 0.5) * 300.0, 0.0)
+        // Leave the face and shoulder in full light.
+        if photon.cloud(place, 34.0, 73) < 0.12 || p3(place.x + 14.0, place.y - 6.0, 0.0).length() < 40.0 { continue }
+        let at = sun.scaled(620.0).add(x.scaled(place.x)).add(y.scaled(place.y)).add(p3(0.0, -10.0, -30.0))
+        let along = x.scaled(chance(i, 533) - 0.5).add(y.scaled(chance(i, 534) - 0.5)).unit()
+        strip(mut leaves[0], [at, at.add(along.scaled(5.0)), at.add(along.scaled(12.0))], along.cross(sun).unit(), 6.0)
+    }
+    for k in 0..4u64 { w.add("leaves", leaves[k], kinds[k], photon.Place {}) }
+}
+
+pub fn build(move fonts: visual.Fonts, cover: f32) -> photon.World needs { std.tasks.Tasks } fails { visual.Error } {
+    let w = photon.World.new()
+    let pose = Pose.new()
+    let target = p3(19.0, -13.0, -38.0)
+    let eye = target.add(p3(0.45, 0.015, 0.89).unit().scaled(1080.0))
+    let skin = w.material(photon.Material.plain(if cover > 0.0 { photon.color(0x3A2418) } else { photon.color(0xB8B0A6) }, 0.6))
+    let head = photon.Mesh.sculpt(Hide { pose, in_head: true }, p3(-17.0, -16.0, -16.0), p3(17.0, 17.0, 18.0), 0.22)
+    let trunk = photon.Mesh.sculpt(Hide { pose, in_head: false }, p3(-36.0, -50.0, -178.0), p3(52.0, 14.0, 26.0), 0.8)
+    let turned = photon.Place { turn: HEAD_TURN }
+    w.add("head", head, skin, turned)
+    w.add("body", trunk, skin, photon.Place { at: p3(0.0, 0.0, 0.0) })
+    let leather = w.material(photon.Material { base: .Mottled { a: photon.color(0xB07A6A), b: photon.color(0x6E433B), scale: 1.3 }, roughness: 0.34, coat: 0.6, bump: 0.3, bump_scale: 0.14 })
+    w.add("nose", photon.Mesh.sculpt(Nose {}, p3(-4.2, -3.2, 12.0), p3(4.2, 1.8, 17.2), 0.06), leather, turned)
+    let picture = w.picture(iris(move fonts)?)
+    for side in [-1.0f32, 1.0] {
+        let c = pose.out(p3(EYE.x * side, EYE.y, EYE.z))
+        // Both eyes look at the camera.
+        let gaze = eye.sub(c).unit()
+        let right = p3(0.0, 1.0, 0.0).cross(gaze).unit()
+        let up = gaze.cross(right)
+        let r = 2.05
+        let ball = w.material(photon.Material { base: .Picture { index: picture, corner: c.sub(right.scaled(r)).add(up.scaled(r)), right: right.scaled(2.0 * r), down: up.scaled(-2.0 * r), around: photon.color(0x120C08) }, roughness: 0.3, ior: 1.0, coat: 1.0 })
+        w.ball("eye", c, EYE_R, ball)
+    }
+    if cover > 0.0 {
+        groom(mut w, head, pose, true, cover, eye)
+        groom(mut w, trunk, pose, false, cover * 0.8, eye)
+        whiskers(mut w, pose)
+    }
+    let sun = p3(0.88, 0.52, 0.16).unit()
+    meadow(mut w, Hide { pose, in_head: false }, eye)
+    forest(mut w, eye, sun)
+
+    // Low warm sun over the camera's left shoulder, blue sky as fill, bright haze behind.
+    w.sky = photon.Sky { zenith: p3(0.32, 0.46, 0.72), horizon: p3(0.85, 0.82, 0.62), ground: p3(0.10, 0.10, 0.05), sun: .Some(photon.Sun { towards: sun, strength: p3(8.6, 6.6, 4.1), radius_degrees: 0.6 }) }
+    // A bright patch of sky beside the camera: soft fill, and the sparkle in the eyes.
+    w.softbox(eye.add(p3(150.0, 420.0, -260.0)), p3(0.0, 0.0, 0.0), 110.0, 110.0, p3(24.0, 25.0, 26.5))
+    w.haze = .Some(photon.Haze { color: p3(0.62, 0.6, 0.42), half: 11000.0 })
+    w.camera = photon.Camera { at: eye, look_at: target, focal_mm: 278.0, f_stop: 4.0, focus: eye.sub(pose.out(p3(2.0, 3.0, 9.0))).length(), unit_mm: 10.0, exposure: 0.0 }
+    w
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    // A fourth argument of 0 leaves the fur off, to judge the sculpture.
+    let cover = scenes.number(3, 5.0)
+    let t0 = std.perf.now_ns()
+    let fonts = visual.Fonts.load("assets/fonts")?
+    provide { std.tasks.PoolTasks, std.Unsafe, photon_gpu.Library, photon_gpu.Cl } {
+        let w = build(move fonts, cover)?
+        std.sys.Stdio.eprintln("modelled in ${(std.perf.now_ns() - t0) / 1_000_000} ms")
+        scenes.shoot(w, "tiger", 1920, 1080)?
+    }
+}

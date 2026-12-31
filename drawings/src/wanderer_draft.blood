@@ -1,0 +1,6 @@
+namespace drawings.wanderer_draft
+
+/// The wanderer at draft quality, for judging changes quickly.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    drawings.wanderer.shoot(drawings.wanderer.draw(visual.Fonts.load("assets/fonts")?)?, "out/wanderer_draft.png", visual.RenderOptions { quality: .Draft, scale: 1.0 })?
+}

@@ -1,0 +1,136 @@
+namespace photon
+
+/// A world as flat arrays for a renderer outside this package, such as a graphics card. Whole
+/// numbers inside `f32` arrays are stored by their bits. The layouts are spelled out where they are
+/// written below; `photon_gpu` reads them with structs of the same shape.
+pub struct Parcel {
+    pub settings: Vec<f32>
+    pub bounds: Vec<f32>
+    pub children: Vec<u32>
+    pub order: Vec<u32>
+    pub shapes: Vec<f32>
+    /// Per triangle: three normals, material, panel.
+    pub shades: Vec<f32>
+    /// Per ball: its material.
+    pub balls: Vec<u32>
+    /// Per hair piece: its colour.
+    pub hairs: Vec<f32>
+    pub materials: Vec<f32>
+    pub panels: Vec<f32>
+    /// Per picture: width, height, first texel. Texels are four numbers each.
+    pub pictures: Vec<u32>
+    pub texels: Vec<f32>
+    pub kept: Vec<f32>
+    pub width: u32
+    pub height: u32
+    pub samples: u32
+    pub exposure: f32
+}
+
+/// Numbers per pixel in the array that `Film.from_parts` reads.
+pub const FILM_PARTS: u64 = 20
+
+priv fn bits(v: u32) -> f32 { std.f32.from_bits(v) }
+
+priv fn put(mut out: Vec<f32>, v: V3) {
+    out.push(v.x)
+    out.push(v.y)
+    out.push(v.z)
+}
+
+pub fn World.parcel(w: World, options: RenderOptions) -> Parcel needs { std.tasks.Tasks } {
+    let tree = Bvh.build(w)
+    let l = w.camera.lens(options.width, options.height)
+    let s: Vec<f32> = []
+    for v in [l.at, l.right, l.up, l.ahead] { put(mut s, v) }
+    for v in [l.half_w, l.half_h, l.radius, l.focus] { s.push(v) }
+    for v in [w.sky.zenith, w.sky.horizon, w.sky.ground] { put(mut s, v) }
+    let sun = w.sky.sun ?? Sun { towards: v3(0.0, 1.0, 0.0), strength: V3 {}, radius_degrees: 0.0 }
+    put(mut s, sun.towards.unit())
+    put(mut s, sun.strength)
+    let k = sun.radius_degrees * std.f32.PI / 180.0
+    s.push(k.tan())
+    s.push(k.sin())
+    let haze = w.haze ?? Haze { color: V3 {}, half: 0.0 }
+    put(mut s, haze.color)
+    s.push(haze.half)
+    s.push(options.clamp)
+    s.push(options.tolerance)
+    let triangles = w.tris.len().to_u32()
+    for v in [options.width, options.height, options.samples, options.bounces, (options.seed & 0xFFFFFFFF).to_u32(), (options.seed >> 32).to_u32(), triangles, triangles + w.balls.len().to_u32(), w.panels.len().to_u32(), if w.sky.sun.is_some() { 1u32 } else { 0 }, if w.haze.is_some() { 1u32 } else { 0 }, tree.order.len().to_u32()] { s.push(bits(v)) }
+
+    let shapes: Vec<f32> = Vec.with_capacity(tree.shapes.len() * 9)
+    for q in tree.shapes { for v in q { shapes.push(v) } }
+    let shades: Vec<f32> = Vec.with_capacity(w.shades.len() * 11)
+    for t in w.shades {
+        for v in [t.na, t.nb, t.nc] { put(mut shades, v) }
+        shades.push(bits(t.material))
+        shades.push(bits(t.panel))
+    }
+    let hairs: Vec<f32> = Vec.with_capacity(w.hairs.len() * 3)
+    for h in w.hairs { put(mut hairs, h.color) }
+    let materials: Vec<f32> = []
+    for m in w.materials { put_material(mut materials, m) }
+    let panels: Vec<f32> = []
+    for p in w.panels {
+        for v in [p.corner, p.u, p.v, p.n, p.glow] { put(mut panels, v) }
+        panels.push(p.area)
+    }
+    let pictures: Vec<u32> = []
+    let texels: Vec<f32> = []
+    for p in w.pictures {
+        for v in [p.w, p.h, (texels.len() / 4).to_u32()] { pictures.push(v) }
+        for t in p.texels {
+            put(mut texels, t.0)
+            texels.push(t.1)
+        }
+    }
+    let kept: Vec<f32> = []
+    for t in w.kept {
+        kept.push(t.0)
+        kept.push(t.1)
+    }
+    Parcel { settings: s, bounds: tree.bounds.clone(), children: tree.children.clone(), order: tree.order.clone(), shapes, shades, balls: [b.material for b in w.balls], hairs, materials, panels, pictures, texels, kept, width: options.width, height: options.height, samples: options.samples, exposure: w.camera.exposure }
+}
+
+/// 33 numbers: kind, seed or picture, scale, then four colours or directions, then the rest.
+priv fn put_material(mut out: Vec<f32>, m: Material) {
+    let none = V3 {}
+    let (kind, seed, scale, a, b, c, d) = match m.base {
+        .Plain(v) => (0u32, 0u32, 1.0f32, v, none, none, none)
+        .Checker { a, b, size } => (1u32, 0u32, size, a, b, none, none)
+        .Mottled { a, b, scale, seed } => (2u32, seed, scale, a, b, none, none)
+        .Marble { base, vein, scale, seed } => (3u32, seed, scale, base, vein, none, none)
+        .Wood { early, late, scale, seed } => (4u32, seed, scale, early, late, none, none)
+        .Picture { index, corner, right, down, around } => (5u32, index, 1.0f32, corner, right, down, around)
+    }
+    out.push(bits(kind))
+    out.push(bits(seed))
+    out.push(scale)
+    for v in [a, b, c, d] { put(mut out, v) }
+    for v in [m.metallic, m.roughness, m.smudges, m.ior, m.transmission] { out.push(v) }
+    put(mut out, m.absorb)
+    for v in [m.coat, m.thin] { out.push(v) }
+    put(mut out, m.glow)
+    put(mut out, m.flesh)
+    for v in [m.bump, m.bump_scale] { out.push(v) }
+}
+
+/// Builds a film from sums over each pixel's samples, `FILM_PARTS` numbers per pixel: light, light of
+/// every other sample, colour, colour of every other sample, direction, distance, and the number of
+/// samples at place 17.
+pub fn Film.from_parts(width: u32, height: u32, exposure: f32, parts: [f32]) -> Film {
+    let px: Vec<V3> = Vec.with_capacity(parts.len() / FILM_PARTS)
+    let guides: Vec<Guide> = Vec.with_capacity(parts.len() / FILM_PARTS)
+    for i in 0..parts.len() / FILM_PARTS {
+        let at = i * FILM_PARTS
+        let n = std.f32.max(parts[at + 17], 1.0)
+        let k = 1.0 / n
+        let h = 1.0 / ((n + 1.0) * 0.5).floor()
+        px.push(three(parts, at).scaled(k))
+        guides.push(Guide { half: three(parts, at + 3).scaled(h), albedo: three(parts, at + 6).scaled(k), albedo_half: three(parts, at + 9).scaled(h), normal: three(parts, at + 12).scaled(k), depth: parts[at + 15] * k, samples: n.to_u32() })
+    }
+    Film { width, height, px, exposure, guides }
+}
+
+priv fn three(v: [f32], at: u64) -> V3 { v3(v[at], v[at + 1], v[at + 2]) }

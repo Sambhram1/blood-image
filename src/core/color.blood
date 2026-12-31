@@ -1,0 +1,70 @@
+namespace visual
+
+/// A straight-alpha colour in the sRGB encoding, one `f32` per channel in `0.0..=1.0`.
+///
+/// Channels hold the encoded (CSS-style) values, not linear light: `Color.hex("#808080")`
+/// has `r == 128/255`. Compositing also happens on encoded values, as browsers do by default.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub a: f32
+}
+
+/// Builds a colour, clamping each channel into `0.0..=1.0`. NaN is a caller bug and traps.
+pub fn Color.rgba(r: f32, g: f32, b: f32, a: f32) -> Color
+    requires r == r && g == g && b == b && a == a
+{
+    Color { r: unit(r), g: unit(g), b: unit(b), a: unit(a) }
+}
+
+pub fn Color.rgb(r: f32, g: f32, b: f32) -> Color { Color.rgba(r, g, b, 1.0) }
+
+pub fn Color.rgba8(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r: r.to_f32() / 255.0, g: g.to_f32() / 255.0, b: b.to_f32() / 255.0, a: a.to_f32() / 255.0 }
+}
+
+pub fn Color.rgb8(r: u8, g: u8, b: u8) -> Color { Color.rgba8(r, g, b, 255) }
+
+/// An opaque colour from a literal: `Color.of(0x38BDF8)`. Bits above the low 24 are ignored.
+pub fn Color.of(rgb: u32) -> Color { Color.rgb8((rgb >> 16).to_u8(), (rgb >> 8).to_u8(), rgb.to_u8()) }
+
+/// An opaque neutral of encoded brightness `v`.
+pub fn Color.gray(v: f32) -> Color { Color.rgb(v, v, v) }
+
+pub fn Color.transparent() -> Color { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+
+/// The same colour with its alpha multiplied by `factor`.
+pub fn Color.faded(c: Color, factor: f32) -> Color { Color.rgba(c.r, c.g, c.b, c.a * factor) }
+
+/// Rec. 709 luma of the encoded channels: the value a grayscale export writes.
+pub fn Color.luma(c: Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// Parses `#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA`; the `#` is optional, digits are any case.
+pub fn Color.hex(text: str) -> Color fails { Error } {
+    let digits = if text.starts_with("#") { text[1..] } else { text[0..] }
+    let n = digits.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { fail .InvalidColor { text: text.clone() } }
+    let short = n <= 4
+    let channels: [u8; 4] = [0, 0, 0, 255]
+    for i in 0..(if short { n } else { n / 2 }) {
+        let hi = hex_digit(digits.byte(if short { i } else { i * 2 }))
+        let lo = hex_digit(digits.byte(if short { i } else { i * 2 + 1 }))
+        if hi is .Some(h) && lo is .Some(l) {
+            channels[i] = h * 16 + l
+        } else {
+            fail .InvalidColor { text: text.clone() }
+        }
+    }
+    Color.rgba8(channels[0], channels[1], channels[2], channels[3])
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }

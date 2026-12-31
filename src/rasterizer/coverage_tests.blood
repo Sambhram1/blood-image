@@ -1,0 +1,64 @@
+namespace visual
+
+priv fn cover(p: Path, rule: FillRule) -> Coverage {
+    rasterize(flatten(p, Transform {}, 0.02), rule, 200, 200, 16)
+}
+
+priv fn area(p: Path) -> f32 {
+    let sum: f64 = 0.0
+    for v in cover(p, .NonZero).values { sum += v.to_f64() }
+    sum.to_f32()
+}
+
+priv fn value_at(c: Coverage, x: u32, y: u32) -> f32 {
+    if x < c.x || y < c.y || x >= c.x + c.w || y >= c.y + c.h { return 0.0 }
+    c.values[((y - c.y) * c.w + (x - c.x)).to_u64()]
+}
+
+test "covered area matches the analytic area" {
+    let square = Rect.new(20.3, 30.6, 50.0, 40.0)
+    let turned = Path.rect(square).transformed(Transform.turn_about(square.center(), 33.0))
+    assert (area(turned) - 2000.0).abs() < 2.0
+    assert (area(Path.circle(100.2, 99.7, 60.0)) - PI * 3600.0).abs() < 10.0
+    assert (area(Path.ring(100.0, 100.0, 60.0, 40.0)) - PI * 2000.0).abs() < 10.0
+    assert (area(Path.wedge(Point.at(100.0, 100.0), 60.0, 0.0, 10.0, 90.0)) - PI * 900.0).abs() < 5.0
+}
+
+test "vertical edges have continuous coverage" {
+    let c = cover(Path.rect(Rect.new(10.37, 10.0, 5.0, 4.0)), .NonZero)
+    assert (value_at(c, 10, 11) - 0.63).abs() < 1e-4 && (value_at(c, 15, 11) - 0.37).abs() < 1e-4
+    assert value_at(c, 12, 11) == 1.0
+}
+
+test "overlaps unite under non-zero and cancel under even-odd" {
+    let p = Path.rect(Rect.new(10.0, 10.0, 20.0, 20.0))
+    p.append(Path.rect(Rect.new(20.0, 20.0, 20.0, 20.0)))
+    assert value_at(cover(p, .NonZero), 25, 25) == 1.0
+    assert value_at(cover(p, .EvenOdd), 25, 25) == 0.0
+    assert value_at(cover(p, .EvenOdd), 12, 12) == 1.0
+}
+
+test "shapes outside or across the canvas clip without error" {
+    assert cover(Path.circle(-500.0, 0.0, 20.0), .NonZero).values.is_empty()
+    assert (area(Path.rect(Rect.new(-1000.0, -1000.0, 5000.0, 5000.0))) - 40000.0).abs() < 0.5
+    assert (area(Path.rect(Rect.new(190.0, 190.0, 50.0, 50.0))) - 100.0).abs() < 0.1
+}
+
+test "strokes cover length times width plus their joins and caps" {
+    let line = Path.line(20.0, 50.0, 120.0, 50.0)
+    assert (area(line.stroked(Stroke { width: 6.0 })) - 600.0).abs() < 1.0
+    assert (area(line.stroked(Stroke { width: 6.0, cap: .Square })) - 636.0).abs() < 1.0
+    assert (area(line.stroked(Stroke { width: 6.0, cap: .Round })) - (600.0 + PI * 9.0)).abs() < 1.5
+    let box = Path.rect(Rect.new(50.0, 50.0, 80.0, 60.0))
+    assert (area(box.stroked(Stroke { width: 10.0 })) - 2800.0).abs() < 2.0
+    assert (area(box.stroked(Stroke { width: 10.0, join: .Bevel })) - 2750.0).abs() < 2.0
+    assert (area(box.stroked(Stroke { width: 10.0, join: .Round })) - (2700.0 + PI * 25.0)).abs() < 2.0
+    assert (area(Path.circle(100.0, 100.0, 50.0).stroked(Stroke { width: 8.0 })) - PI * 800.0).abs() < 8.0
+}
+
+test "dashes cover their share of the line" {
+    let line = Path.line(20.0, 50.0, 120.0, 50.0)
+    assert (area(line.stroked(Stroke { width: 4.0, dash: [10.0, 10.0] })) - 200.0).abs() < 1.0
+    assert (area(line.stroked(Stroke { width: 4.0, dash: [10.0, 10.0], dash_offset: 15.0 })) - 200.0).abs() < 1.0
+    assert (area(line.stroked(Stroke { width: 4.0, dash: [0.0, 0.0] })) - 400.0).abs() < 1.0
+}

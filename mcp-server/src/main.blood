@@ -1,0 +1,51 @@
+namespace blood_visual_mcp
+
+/// Serves Blood Visual over MCP on stdin and stdout. Run it from the repository root, or set
+/// `BLOOD_VISUAL_HOME` to that folder.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let home = std.sys.Env.var("BLOOD_VISUAL_HOME") ?? "."
+    let blood = std.sys.Env.var("BLOOD_VISUAL_COMPILER") ?? "blood"
+    try {
+        if !std.sys.Fs.exists("$home/assets/fonts")? {
+            std.sys.Stdio.eprintln("blood_visual: no assets/fonts in \"$home\"; start in the repository root or set BLOOD_VISUAL_HOME")
+            return 1
+        }
+        let session = mcp.Session.new(mcp.Session.Config { instructions: .Some(INSTRUCTIONS), ..mcp.Session.Config.new("blood_visual", "0.1.0") }, mcp.Catalog.new(tools: catalog()?)?)?
+        let runner = mcp.stdio.Runner.new()
+        let state = State { home, blood, outcomes: [] }
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let result = answer(mut state, call)
+                    let _ = session.reply_tool(call.id, move result)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("blood_visual: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("blood_visual: $message"); 1 }
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood_visual: $kind at $path"); 1 }
+    }
+}
+
+const INSTRUCTIONS: str = "Draw images by writing Blood code. Read get_api_reference (topic: api-reference) first, call validate while iterating, look at the overlay it returns, then call render. A drawing is `pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error }`."
+
+struct State {
+    home: str
+    blood: str
+    /// The latest failure or report for each drawing name.
+    outcomes: Vec<(str, Outcome)>
+}
+
+/// `stage` is `arguments`, `compile`, `render`, or `done`. Everything but `done` is a failure.
+@derive(Eq, std.Json)
+pub struct Outcome {
+    pub stage: str
+    pub message: str = ""
+    /// Compiler or runtime output; line numbers refer to `file`.
+    pub diagnostics: str = ""
+    pub file: str = ""
+    pub report: Option<studio.Report> = .None
+}

@@ -1,0 +1,104 @@
+namespace examples.luxury_ad
+
+/// A perfume advertisement: marble, warm light, a glass bottle built from gradients.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1080, 1350, move fonts)?
+    backdrop(mut s)?
+    s.group(visual.Layer { name: "bottle", effects: [.DropShadow { dx: 0.0, dy: 10.0, sigma: 9.0, color: visual.Color.rgba(0.02, 0.01, 0.0, 0.75) }] }) { mut g => bottle(mut g)? }
+
+    let gold = visual.Paint.linear(at(300.0, 0.0), at(780.0, 0.0), visual.hex_stops(["#B98A44", "#F6E2B0", "#C99A52", "#F3DCA4", "#A87A38"])?)
+    let cream = visual.Paint.hex("#EFE3CF")?
+    let _ = s.text("MAISON ORVELLE", 540.0, 118.0, visual.TextStyle { size: 22.0, weight: 500, letter_spacing: 0.42, align: .Center }, cream)?
+    let _ = s.text("Noir Ambré", 540.0, 246.0, visual.TextStyle { family: "Visual Serif", size: 118.0, letter_spacing: -0.01, align: .Center }, gold)?
+    let _ = s.text("the warmth that stays", 540.0, 304.0, visual.TextStyle { family: "Visual Serif", italic: true, size: 31.0, align: .Center }, cream)?
+
+    s.fill(visual.Path.rect(visual.Rect.new(510.0, 1246.0, 60.0, 1.5)), gold)
+    let _ = s.text("AMBER  ·  SMOKED VANILLA  ·  CEDAR", 540.0, 1226.0, visual.TextStyle { size: 16.0, weight: 500, letter_spacing: 0.3, align: .Center }, cream)?
+    let _ = s.text("Eau de Parfum, 100 ml", 540.0, 1284.0, visual.TextStyle { size: 17.0, weight: 300, letter_spacing: 0.06, align: .Center }, cream)?
+    s
+}
+
+priv fn at(x: f32, y: f32) -> visual.Point { visual.Point.at(x, y) }
+
+priv fn backdrop(mut s: visual.Scene) fails { visual.Error } {
+    let all = visual.Path.rect(s.frame())
+    s.background(visual.Paint.across(s.frame(), 180.0, visual.hex_stops(["#1A100B", "#2B1A10", "#120A07"])?))
+    // The wall: dark marble, lit from the upper left.
+    s.group(visual.Layer { name: "marble wall", opacity: 0.5, blend: .Screen, mask: .Some(visual.Paint.radial(at(430.0, 520.0), 820.0, visual.hex_stops(["#FFFFFFFF", "#FFFFFF66", "#FFFFFF00"])?)) }) { mut g =>
+        let veins = visual.Texture { kind: .Marble, scale: 420.0, seed: 11 }
+        g.fill(all, visual.Paint.textured(veins, visual.hex_stops(["#E0A868", "#6B4424", "#38220F", "#2A190C"])?))
+    }
+    s.fill(all, visual.Paint.radial(at(540.0, 690.0), 560.0, visual.hex_stops(["#FFB45C66", "#D9792A2E", "#D9792A00"])?))
+    // Light shafts, blurred until they have no edges.
+    s.group(visual.Layer { name: "light", blend: .Screen, opacity: 0.35, effects: [.Blur { sigma: 26.0 }] }) { mut g =>
+        for i in 0..3u32 {
+            let x = i.to_f32() * 150.0 - 120.0
+            let beam = visual.Path.polygon([at(x, -40.0), at(x + 60.0, -40.0), at(x + 720.0, 1100.0), at(x + 540.0, 1100.0)])
+            g.fill(beam, visual.Paint.linear(at(0.0, 0.0), at(0.0, 1050.0), visual.hex_stops(["#FFD9A0AA", "#FFC98000"])?))
+        }
+    }
+    // The table, its lit rim, and the bottle's reflection in it.
+    let table = visual.Rect.new(0.0, 1062.0, 1080.0, 288.0)
+    s.fill(visual.Path.rect(table), visual.Paint.across(table, 180.0, visual.hex_stops(["#4A2D18", "#1C100A", "#0B0604"])?))
+    s.group(visual.Layer { name: "table stone", opacity: 0.35, blend: .Overlay }) { mut g =>
+        g.fill(visual.Path.rect(table), visual.Paint.textured(visual.Texture { kind: .Stone, scale: 160.0, seed: 4 }, visual.hex_stops(["#000000", "#FFFFFF"])?))
+    }
+    s.fill(visual.Path.rect(visual.Rect.new(0.0, 1061.0, 1080.0, 1.6)), visual.Paint.linear(at(0.0, 0.0), at(1080.0, 0.0), visual.hex_stops(["#FFCF8A00", "#FFDDA8CC", "#FFCF8A00"])?))
+    let flipped = visual.Transform.scale_by(1.0, -1.0).translate(0.0, 2.0 * 1096.0)
+    s.group(visual.Layer { name: "reflection", bleeds: true, transform: flipped, opacity: 0.32, effects: [.Blur { sigma: 5.0 }], mask: .Some(visual.Paint.linear(at(0.0, 1096.0), at(0.0, 900.0), visual.hex_stops(["#FFFFFFFF", "#FFFFFF00"])?)) }) { mut g => bottle(mut g)? }
+    s.group(visual.Layer { name: "contact shadow", effects: [.Blur { sigma: 13.0 }] }) { mut g =>
+        g.fill(visual.Path.ellipse(556.0, 1100.0, 212.0, 15.0), visual.Paint.hex("#000000D9")?)
+    }
+}
+
+priv fn bottle(mut s: visual.Scene) fails { visual.Error } {
+    let body = visual.Rect.new(350.0, 590.0, 380.0, 506.0)
+    let glass = visual.Path.rounded_rect(body, 34.0)
+
+    // Cap and collar: brushed gold. Dark-light-dark across the width reads as a cylinder.
+    let cylinder = ["#3A2508", "#B07F33", "#FCEBBB", "#C6923F", "#7A5218", "#E3BC6E", "#4A300C"]
+    let cap = visual.Rect.new(459.0, 404.0, 162.0, 138.0)
+    s.group(visual.Layer { name: "cap", effects: [.InnerShadow { dx: 0.0, dy: -7.0, sigma: 6.0, color: visual.Color.rgba(0.1, 0.05, 0.0, 0.7) }] }) { mut g =>
+        g.fill(visual.Path.rounded_rect(cap, 9.0), visual.Paint.across(cap, 90.0, visual.hex_stops(cylinder)?))
+        g.group(visual.Layer { blend: .SoftLight, opacity: 0.55, clip: .Some(visual.Path.rounded_rect(cap, 9.0)) }) { mut m =>
+            m.fill(visual.Path.rect(cap), visual.Paint.textured(visual.Texture { kind: .Metal, scale: 260.0, seed: 5 }, visual.hex_stops(["#000000", "#FFFFFF"])?))
+        }
+        g.fill(visual.Path.rounded_rect(visual.Rect.new(459.0, 404.0, 162.0, 5.0), 2.5), visual.Paint.hex("#FFF3D088")?)
+    }
+    let collar = visual.Rect.new(486.0, 542.0, 108.0, 50.0)
+    s.fill(visual.Path.rect(collar), visual.Paint.across(collar, 90.0, visual.hex_stops(cylinder)?))
+    for i in 0..4u32 { s.fill(visual.Path.rect(visual.Rect.new(486.0, 550.0 + i.to_f32() * 11.0, 108.0, 2.0)), visual.Paint.hex("#2A180480")?) }
+
+    // Glass: thick dark walls, and perfume that glows where the light comes through.
+    s.group(visual.Layer { name: "glass", effects: [.InnerShadow { dx: 0.0, dy: 0.0, sigma: 16.0, color: visual.Color.hex("#1B0A02E6")? }, .InnerGlow { sigma: 2.2, color: visual.Color.hex("#FFDFA6")?, strength: 0.75 }] }) { mut g =>
+        g.fill(glass, visual.Paint.across(body, 180.0, visual.hex_stops(["#7C451A", "#5A2D0D", "#3A1A06"])?))
+        let juice = visual.Path.rounded_rect_each(visual.Rect.new(374.0, 664.0, 332.0, 408.0), 6.0, 6.0, 20.0, 20.0)
+        g.fill(juice, visual.Paint.Radial { center: at(540.0, 880.0), radius: 330.0, focus: at(470.0, 800.0), stops: visual.hex_stops(["#FFC765", "#E88A25", "#A94D0D", "#5B2205"])?, mix: .Oklab })
+        g.fill(visual.Path.rect(visual.Rect.new(374.0, 663.0, 332.0, 3.0)), visual.Paint.hex("#FFE9BF99")?)
+        g.fill(visual.Path.rect(visual.Rect.new(537.0, 592.0, 5.0, 440.0)), visual.Paint.hex("#FFF0D024")?)
+    }
+    // Reflections of a tall softbox on both sides.
+    s.group(visual.Layer { name: "highlights", clip: .Some(glass), blend: .Screen, effects: [.Blur { sigma: 3.0 }] }) { mut g =>
+        let tall = visual.hex_stops(["#FFFFFFD0", "#FFF3DD60", "#FFFFFF08"])?
+        g.fill(visual.Path.rounded_rect(visual.Rect.new(366.0, 612.0, 20.0, 440.0), 10.0), visual.Paint.linear(at(0.0, 612.0), at(0.0, 1052.0), tall.clone()))
+        g.fill(visual.Path.rounded_rect(visual.Rect.new(702.0, 640.0, 9.0, 380.0), 4.0), visual.Paint.linear(at(0.0, 640.0), at(0.0, 1020.0), tall))
+        g.fill(visual.Path.polygon([at(400.0, 590.0), at(480.0, 590.0), at(420.0, 1096.0), at(350.0, 1096.0)]), visual.Paint.hex("#FFFFFF14")?)
+    }
+
+    // Label: heavy paper with a gold hairline.
+    let label = visual.Rect.new(424.0, 764.0, 232.0, 214.0)
+    s.group(visual.Layer { name: "label", effects: [.DropShadow { dx: 0.0, dy: 3.0, sigma: 5.0, color: visual.Color.rgba(0.1, 0.03, 0.0, 0.6) }] }) { mut g =>
+        g.fill(visual.Path.rect(label), visual.Paint.textured(visual.Texture { kind: .Paper, scale: 90.0, seed: 8 }, visual.hex_stops(["#D9C9AC", "#F6ECD9"])?))
+        g.stroke(visual.Path.rect(visual.Rect.new(434.0, 774.0, 212.0, 194.0)), visual.Paint.hex("#A87A38")?, visual.Stroke { width: 1.2 })
+        let ink = visual.Paint.hex("#2A190C")?
+        let _ = g.text("O", 540.0, 846.0, visual.TextStyle { family: "Visual Serif", size: 58.0, align: .Center }, visual.Paint.hex("#A87A38")?)?
+        let _ = g.text("Noir Ambré", 540.0, 890.0, visual.TextStyle { family: "Visual Serif", size: 27.0, align: .Center }, ink)?
+        let _ = g.text("ORVELLE · PARIS", 540.0, 926.0, visual.TextStyle { size: 10.5, weight: 600, letter_spacing: 0.28, align: .Center }, ink)?
+        let _ = g.text("100 ml  3.4 fl. oz", 540.0, 950.0, visual.TextStyle { size: 9.5, letter_spacing: 0.08, align: .Center }, ink)?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let s = draw(visual.Fonts.load("assets/fonts")?)?
+    visual.finish(s, "out/luxury_ad.png")?
+}

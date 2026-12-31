@@ -1,0 +1,27 @@
+namespace visual
+
+/// Every failure Blood Visual reports to its caller. File-system failures stay `std.sys.IoError`.
+@derive(Eq, Show)
+pub enum Error {
+    /// SVG path data that does not parse; `at` is a byte offset.
+    InvalidPath { at: u64, reason: str }
+    /// SVG has no equivalent for this part of the scene.
+    NotInSvg { feature: str }
+    /// A canvas or raster dimension is zero, or exceeds `MAX_DIMENSION` / `MAX_PIXELS`.
+    InvalidSize { width: u32, height: u32 }
+    /// Text that is not `#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA`.
+    InvalidColor { text: str }
+    /// A raster whose byte count does not equal `width * height * bytes per pixel`.
+    InvalidRaster { expected: u64, actual: u64 }
+    /// No usable `.ttf` file in the folder.
+    NoFonts { folder: str }
+    /// A file that is not a readable TrueType font.
+    BadFont { file: str }
+    UnknownFamily { family: str, available: str }
+    /// A picture that no supported decoder accepts.
+    BadPicture { file: str }
+    /// The output path has an extension no exporter handles.
+    UnknownExtension { path: str }
+    /// The encoder refused the image, for example because it is too large for the format.
+    NotEncodable { path: str }
+}

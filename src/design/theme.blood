@@ -1,0 +1,72 @@
+namespace visual
+
+/// The starting points `Theme.of` knows.
+@derive(Copy, Eq, Show)
+pub enum Style { Minimalist, Swiss, Editorial, Luxury, Brutalist, Fintech, Technology, Corporate, Retro, Futuristic, Cinematic, Glass }
+
+/// Colours, type and shape decisions that belong together. A theme draws nothing by itself and
+/// fixes no layout. Override any field: `visual.Theme { accent: c, ..visual.Theme.of(.Swiss) }`.
+@derive(Eq, Show)
+pub struct Theme {
+    pub background: Color
+    /// Cards and panels.
+    pub surface: Color
+    /// Main text, on `background` and on `surface`.
+    pub ink: Color
+    /// Secondary text.
+    pub muted: Color
+    pub accent: Color
+    pub accent_two: Color
+    /// Hairlines and card borders.
+    pub line: Color
+    /// Families, weights and spacing; set `size` where used.
+    pub display: TextStyle
+    pub body: TextStyle
+    /// Small labels, usually set in capitals.
+    pub label: TextStyle
+    pub radius: f32
+    pub border: f32
+    /// Drawn under cards; empty for flat styles.
+    pub depth: Vec<Effect>
+}
+
+pub fn Theme.of(style: Style) -> Theme {
+    let sans = TextStyle { line_height: 1.5 }
+    let serif = TextStyle { family: "Visual Serif", line_height: 1.08, letter_spacing: -0.01 }
+    let mono = TextStyle { family: "JetBrains Mono", line_height: 1.5 }
+    let bold = TextStyle { weight: 700, line_height: 1.05, letter_spacing: -0.03 }
+    let caps = TextStyle { weight: 600, letter_spacing: 0.14 }
+    let soft: Vec<Effect> = [Effect.DropShadow { dx: 0.0, dy: 18.0, sigma: 24.0, color: Color.rgba(0.05, 0.08, 0.2, 0.14) }, .DropShadow { dx: 0.0, dy: 2.0, sigma: 3.0, color: Color.rgba(0.05, 0.08, 0.2, 0.1) }]
+    let deep: Vec<Effect> = [Effect.DropShadow { dx: 0.0, dy: 24.0, sigma: 30.0, color: Color.rgba(0.0, 0.0, 0.0, 0.5) }]
+    match style {
+        .Minimalist => Theme { background: Color.of(0xFAFAF8), surface: Color.of(0xFFFFFF), ink: Color.of(0x161616), muted: Color.of(0x7A7A76), accent: Color.of(0x161616), accent_two: Color.of(0xC9C5BC), line: Color.of(0xE4E2DC), display: TextStyle { weight: 300, letter_spacing: -0.03, line_height: 1.08 }, body: sans, label: TextStyle { weight: 500, letter_spacing: 0.04 }, radius: 2.0, border: 1.0, depth: [] }
+        .Swiss => Theme { background: Color.of(0xF4F1EA), surface: Color.of(0xFFFFFF), ink: Color.of(0x111111), muted: Color.of(0x5F5B54), accent: Color.of(0xE2231A), accent_two: Color.of(0x111111), line: Color.of(0x111111), display: TextStyle { weight: 900, letter_spacing: -0.035, line_height: 0.92 }, body: sans, label: TextStyle { weight: 700 }, radius: 0.0, border: 2.0, depth: [] }
+        .Editorial => Theme { background: Color.of(0xEFE9DF), surface: Color.of(0xF9F5EE), ink: Color.of(0x1D1A17), muted: Color.of(0x6E655A), accent: Color.of(0x9C2F1F), accent_two: Color.of(0x2F4A43), line: Color.of(0xC9BFAF), display: serif, body: TextStyle { line_height: 1.55 }, label: caps, radius: 0.0, border: 1.0, depth: [] }
+        .Luxury => Theme { background: Color.of(0x100C0A), surface: Color.of(0x1B1512), ink: Color.of(0xF1E7D6), muted: Color.of(0xA89982), accent: Color.of(0xD2A85C), accent_two: Color.of(0x6B4A22), line: Color.of(0x4A3A24), display: serif, body: TextStyle { weight: 300, line_height: 1.6 }, label: TextStyle { weight: 500, letter_spacing: 0.32 }, radius: 0.0, border: 1.0, depth: deep }
+        .Brutalist => Theme { background: Color.of(0xF5E94B), surface: Color.of(0xFFFFFF), ink: Color.of(0x000000), muted: Color.of(0x2B2B2B), accent: Color.of(0xFF3D8B), accent_two: Color.of(0x2F5BFF), line: Color.of(0x000000), display: TextStyle { weight: 900, letter_spacing: -0.045, line_height: 0.88 }, body: TextStyle { family: "JetBrains Mono", line_height: 1.4 }, label: TextStyle { family: "JetBrains Mono", weight: 700 }, radius: 0.0, border: 5.0, depth: [.DropShadow { dx: 12.0, dy: 12.0, sigma: 0.0, color: Color.of(0x000000) }] }
+        .Fintech => Theme { background: Color.of(0xF3F6FC), surface: Color.of(0xFFFFFF), ink: Color.of(0x0B1B3B), muted: Color.of(0x5B6B8C), accent: Color.of(0x3056F5), accent_two: Color.of(0x12B886), line: Color.of(0xDFE6F3), display: bold, body: sans, label: TextStyle { weight: 600 }, radius: 24.0, border: 1.0, depth: soft }
+        .Technology => Theme { background: Color.of(0x0A0E17), surface: Color.of(0x121A29), ink: Color.of(0xE8EEF9), muted: Color.of(0x8494AF), accent: Color.of(0x4CC9F0), accent_two: Color.of(0x7B61FF), line: Color.of(0x24314A), display: bold, body: sans, label: TextStyle { family: "JetBrains Mono" }, radius: 14.0, border: 1.0, depth: deep }
+        .Corporate => Theme { background: Color.of(0xFFFFFF), surface: Color.of(0xF2F5F8), ink: Color.of(0x1A2733), muted: Color.of(0x5C6B78), accent: Color.of(0x00558C), accent_two: Color.of(0xF2A900), line: Color.of(0xD5DDE4), display: TextStyle { weight: 600, letter_spacing: -0.015, line_height: 1.15 }, body: sans, label: TextStyle { weight: 600, letter_spacing: 0.04 }, radius: 6.0, border: 1.0, depth: [] }
+        .Retro => Theme { background: Color.of(0xF3DFB8), surface: Color.of(0xFBEFD5), ink: Color.of(0x3B2417), muted: Color.of(0x84593C), accent: Color.of(0xD9512C), accent_two: Color.of(0x2A8C82), line: Color.of(0x3B2417), display: TextStyle { family: "Visual Serif", weight: 900, line_height: 1.0, letter_spacing: -0.01 }, body: sans, label: caps, radius: 18.0, border: 3.0, depth: [] }
+        .Futuristic => Theme { background: Color.of(0x05030F), surface: Color.of(0x120C2B), ink: Color.of(0xF2EEFF), muted: Color.of(0x9A8FC7), accent: Color.of(0x00F5D4), accent_two: Color.of(0xF72585), line: Color.of(0x3A2B74), display: TextStyle { weight: 300, letter_spacing: 0.08, line_height: 1.1 }, body: TextStyle { weight: 300, line_height: 1.55 }, label: mono, radius: 4.0, border: 1.5, depth: [.OuterGlow { sigma: 18.0, color: Color.rgba(0.0, 0.96, 0.83, 0.35) }] }
+        .Cinematic => Theme { background: Color.of(0x0B0D10), surface: Color.of(0x16191E), ink: Color.of(0xF3EEE6), muted: Color.of(0x9B9A96), accent: Color.of(0xE98A3A), accent_two: Color.of(0x2F8F9D), line: Color.of(0x33383F), display: TextStyle { weight: 300, letter_spacing: 0.22, line_height: 1.2 }, body: TextStyle { weight: 300, line_height: 1.6 }, label: TextStyle { weight: 500, letter_spacing: 0.3 }, radius: 0.0, border: 1.0, depth: deep }
+        .Glass => Theme { background: Color.of(0x1B1F4B), surface: Color.rgba(1.0, 1.0, 1.0, 0.16), ink: Color.of(0xFFFFFF), muted: Color.rgba(1.0, 1.0, 1.0, 0.74), accent: Color.of(0xFF7AC6), accent_two: Color.of(0x6EE7F9), line: Color.rgba(1.0, 1.0, 1.0, 0.38), display: bold, body: sans, label: TextStyle { weight: 600 }, radius: 28.0, border: 1.5, depth: [.DropShadow { dx: 0.0, dy: 16.0, sigma: 22.0, color: Color.rgba(0.05, 0.03, 0.25, 0.28) }] }
+    }
+}
+
+/// The display style at a size. `body_at` and `label_at` do the same for the other two.
+pub fn Theme.display_at(t: Theme, size: f32) -> TextStyle { TextStyle { size, ..t.display.clone() } }
+
+pub fn Theme.body_at(t: Theme, size: f32) -> TextStyle { TextStyle { size, ..t.body.clone() } }
+
+pub fn Theme.label_at(t: Theme, size: f32) -> TextStyle { TextStyle { size, ..t.label.clone() } }
+
+/// `style` with another alignment.
+pub fn TextStyle.aligned(style: TextStyle, align: Align) -> TextStyle { TextStyle { align, ..style.clone() } }
+
+/// Black or white, whichever reads better on `c`.
+pub fn Color.readable_ink(c: Color) -> Color {
+    let dark = Color.gray(0.05)
+    let light = Color.gray(1.0)
+    if c.contrast(dark) >= c.contrast(light) { dark } else { light }
+}

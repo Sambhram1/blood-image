@@ -1,0 +1,10 @@
+// Renders a photon world on the graphics card through OpenCL, which is looked up at run time.
+Package {
+    name: "photon_gpu"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Scheduler]
+    ffi: Ffi { symbols: ["LoadLibraryA", "GetProcAddress", "@indirect"] }
+    deps: [
+        Dep { name: "photon", source: .Path { path: "../photon" }, caps: [.Fs, .Stdio, .Scheduler] }
+    ]
+}

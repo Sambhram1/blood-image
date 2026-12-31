@@ -1,0 +1,59 @@
+namespace visual
+
+/// Writes the canvas in the format its extension names: `.png`, `.jpg`, `.jpeg`, `.webp` or
+/// `.bmp`. PNG and WebP are lossless and keep transparency. JPEG is composited over white and
+/// written at quality 92; BMP support for alpha varies between readers.
+pub fn Canvas.save(c: Canvas, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = c.encode_for(path)?
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write(path, bytes)?
+}
+
+/// The bytes `save` would write for a file called `path`.
+pub fn Canvas.encode_for(c: Canvas, path: str) -> Vec<u8> fails { Error } {
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".png") { return visual.png.encode(c.to_raster(.Rgba8)) }
+    let jpeg = name.ends_with(".jpg") || name.ends_with(".jpeg")
+    if !jpeg && !name.ends_with(".webp") && !name.ends_with(".bmp") { fail .UnknownExtension { path: path.clone() } }
+    let picture = if jpeg { over_white(c).to_codec() } else { c.to_codec() }
+    try {
+        if jpeg { image.jpeg_encode(picture, 92)? } else if name.ends_with(".webp") { image.webp_encode(picture)? } else { image.bmp_encode(picture)? }
+    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.NotEncodable { path: path.clone() } }
+}
+
+/// Writes a PNG with a chosen sample format, such as 16-bit or grayscale.
+pub fn Canvas.save_png_as(c: Canvas, path: str, format: PixelFormat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, visual.png.encode(c.to_raster(format)))?
+}
+
+/// Reads a PNG, JPEG, WebP, GIF or BMP picture.
+pub fn Canvas.read(path: str) -> Canvas needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let picture = try { image.decode(bytes, image.Caps { max_pixels: MAX_PIXELS })? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.BadPicture { file: path.clone() }
+    }
+    let c = Canvas.new(picture.w, picture.h)?
+    let i: u64 = 0
+    while i < c.px.len() {
+        c.put(i, premultiply(Color.rgba8(picture.pixels[i], picture.pixels[i + 1], picture.pixels[i + 2], picture.pixels[i + 3])))
+        i += 4
+    }
+    c
+}
+
+priv fn Canvas.to_codec(c: Canvas) -> image.Image {
+    let raster = c.to_raster(.Rgba8)
+    image.Image { w: c.width, h: c.height, pixels: raster.bytes.clone() }
+}
+
+priv fn over_white(c: Canvas) -> Canvas {
+    let out = Canvas { width: c.width, height: c.height, px: c.px.clone() }
+    let white = Pixel { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    let i: u64 = 0
+    while i < out.px.len() {
+        out.put(i, composite(white, out.at(i), 1.0, .Normal))
+        i += 4
+    }
+    out
+}

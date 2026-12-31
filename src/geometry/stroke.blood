@@ -1,0 +1,176 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub enum Cap { Butt, Round, Square }
+
+@derive(Copy, Eq, Show)
+pub enum Join { Miter, Round, Bevel }
+
+/// How a line is drawn along a path. `dash` alternates drawn and skipped lengths; empty is solid.
+@derive(Eq, Show)
+pub struct Stroke {
+    pub width: f32 = 1.0
+    pub cap: Cap = .Butt
+    pub join: Join = .Miter
+    /// Miters longer than this many line widths turn into bevels.
+    pub miter_limit: f32 = 4.0
+    pub dash: Vec<f32> = []
+    pub dash_offset: f32 = 0.0
+}
+
+/// The area a stroke covers, as a path to fill with the non-zero rule.
+///
+/// Every segment, join and cap becomes its own convex piece wound the same way; the
+/// non-zero rule unites them, so tight curves and self-crossings need no special cases.
+pub fn Path.stroked(p: Path, style: Stroke) -> Path {
+    let half = style.width / 2.0
+    let pieces = Contours.new()
+    if half > 0.0 {
+        let lines = flatten(p, Transform {}, 0.05)
+        let dashed = style.dash.len() > 0 && style.dash.fold(0.0f32, { sum, d => sum + d }) > 0.0
+        if dashed { lines = split_dashes(lines, style) }
+        for i in 0..lines.ends.len() {
+            stroke_contour(mut pieces, lines.points.view_of()[lines.start_of(i)..lines.ends[i]], lines.closed[i], half, style)
+        }
+    }
+    let out = Path.new()
+    for i in 0..pieces.ends.len() {
+        out.append(Path.polygon(pieces.points.view_of()[pieces.start_of(i)..pieces.ends[i]]))
+    }
+    out
+}
+
+priv fn stroke_contour(mut out: Contours, raw: [Point], closed: bool, half: f32, style: Stroke) {
+    let pts: Vec<Point> = []
+    for p in raw {
+        if pts.is_empty() || p.sub(pts[pts.len() - 1]).length() > 1e-4 { pts.push(p) }
+    }
+    if closed && pts.len() > 1 && pts[0].sub(pts[pts.len() - 1]).length() <= 1e-4 { pts.truncate(pts.len() - 1) }
+    let n = pts.len()
+    if n == 0 { return }
+    if n == 1 {
+        // A zero-length line has no direction: only a round or square cap makes it visible.
+        let p = pts[0]
+        match style.cap {
+            .Round => push_disc(mut out, p, half)
+            .Square => push_convex(mut out, [p.add(Point.at(-half, -half)), p.add(Point.at(half, -half)), p.add(Point.at(half, half)), p.add(Point.at(-half, half))])
+            .Butt => {}
+        }
+        return
+    }
+    let loops = closed && n > 2
+    let count = if loops { n } else { n - 1 }
+    for i in 0..count {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let dir = unit_vector(b.sub(a))
+        let side = Point.at(-dir.y * half, dir.x * half)
+        let from = a
+        let to = b
+        if !loops && style.cap == .Square {
+            if i == 0 { from = a.sub(dir.scaled(half)) }
+            if i + 1 == count { to = b.add(dir.scaled(half)) }
+        }
+        push_convex(mut out, [from.add(side), to.add(side), to.sub(side), from.sub(side)])
+        if loops || i + 1 < count {
+            let after = pts[(i + 2) % n]
+            push_join(mut out, b, dir, unit_vector(after.sub(b)), half, style)
+        }
+    }
+    if !loops && style.cap == .Round {
+        push_disc(mut out, pts[0], half)
+        push_disc(mut out, pts[n - 1], half)
+    }
+}
+
+priv fn push_join(mut out: Contours, at: Point, before: Point, after: Point, half: f32, style: Stroke) {
+    let turn = cross(before, after)
+    let along = dot(before, after)
+    if turn.abs() < 1e-5 && along > 0.0 { return }
+    if style.join == .Round {
+        // Flattened curves turn by tiny angles whose gap a full disc would only repaint.
+        push_disc(mut out, at, half)
+        return
+    }
+    // The gap opens on the outer side of the turn.
+    let sign: f32 = if turn > 0.0 { -1.0 } else { 1.0 }
+    let a = at.add(Point.at(-before.y, before.x).scaled(half * sign))
+    let b = at.add(Point.at(-after.y, after.x).scaled(half * sign))
+    // Miter length over line width is 1 / sin(half the angle between the segments).
+    let half_cos_sq = (1.0 + along) / 2.0
+    if style.join == .Miter && half_cos_sq * style.miter_limit * style.miter_limit >= 1.0 {
+        let middle = a.add(b).scaled(0.5).sub(at)
+        let tip = at.add(middle.scaled(1.0 / half_cos_sq))
+        push_convex(mut out, [at, a, tip, b])
+    } else {
+        push_convex(mut out, [at, a, b])
+    }
+}
+
+/// Adds a convex piece, reversed if needed so that every piece winds the same way.
+priv fn push_convex(mut out: Contours, corners: [Point]) {
+    let area: f32 = 0.0
+    let n = corners.len()
+    for i in 0..n { area += cross(corners[i].sub(corners[0]), corners[(i + 1) % n].sub(corners[0])) }
+    if area >= 0.0 {
+        out.add(corners)
+    } else {
+        out.add([corners[n - 1 - i] for i in 0..n])
+    }
+}
+
+priv fn push_disc(mut out: Contours, center: Point, radius: f32) {
+    // Chords stay within 0.05 of the circle.
+    let sides = std.f32.clamp((PI / (0.1 / std.f32.max(radius, 0.1)).sqrt()).ceil(), 8.0, 256.0).to_u32()
+    let corners: Vec<Point> = []
+    for i in 0..sides {
+        let (s, c) = (2.0 * PI * i.to_f32() / sides.to_f32()).sin_cos()
+        corners.push(Point.at(center.x + radius * c, center.y + radius * s))
+    }
+    out.add(corners)
+}
+
+priv fn split_dashes(lines: Contours, style: Stroke) -> Contours {
+    let out = Contours.new()
+    let total = style.dash.fold(0.0f32, { sum, d => sum + d })
+    for i in 0..lines.ends.len() {
+        let from = lines.start_of(i)
+        let n = lines.ends[i] - from
+        let slot: u64 = 0
+        let left = style.dash_offset - (style.dash_offset / total).floor() * total
+        while left >= style.dash[slot % style.dash.len()] {
+            left -= style.dash[slot % style.dash.len()]
+            slot += 1
+        }
+        left = style.dash[slot % style.dash.len()] - left
+        if slot % 2 == 0 { out.points.push(lines.points[from]) }
+        for k in 0..(if lines.closed[i] { n } else { n - 1 }) {
+            let a = lines.points[from + k]
+            let b = lines.points[from + (k + 1) % n]
+            let length = b.sub(a).length()
+            let done: f32 = 0.0
+            while length - done > left {
+                done += left
+                let p = a.lerp(b, done / length)
+                if slot % 2 == 0 {
+                    out.points.push(p)
+                    out.finish(false)
+                } else {
+                    out.points.push(p)
+                }
+                slot += 1
+                // A zero-length dash still advances through the pattern, whose total is positive.
+                left = style.dash[slot % style.dash.len()]
+            }
+            left -= length - done
+            if slot % 2 == 0 { out.points.push(b) }
+        }
+        out.finish(false)
+    }
+    out
+}
+
+priv fn unit_vector(v: Point) -> Point {
+    let n = v.length()
+    if n < 1e-9 { Point.at(0.0, 0.0) } else { v.scaled(1.0 / n) }
+}

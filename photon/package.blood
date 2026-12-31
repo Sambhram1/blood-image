@@ -1,0 +1,10 @@
+// Physically based 3D rendering. It uses `visual` only for pictures on surfaces and for image files.
+Package {
+    name: "photon"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "noise", source: .Blood }
+        Dep { name: "visual", source: .Path { path: ".." }, caps: [.Fs, .Stdio] }
+    ]
+}

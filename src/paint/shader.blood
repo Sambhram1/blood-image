@@ -1,0 +1,177 @@
+namespace visual
+
+/// One premultiplied RGBA sample.
+@derive(Copy, Eq, Show)
+pub struct Pixel { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+priv fn premultiply(c: Color) -> Pixel { Pixel { r: c.r * c.a, g: c.g * c.a, b: c.b * c.a, a: c.a } }
+
+@derive(Copy)
+priv enum Field {
+    Flat
+    Linear { from: Point, step: Point }
+    Radial { focus: Point, delta: Point, radius: f32 }
+    Conic { center: Point, start: f32 }
+    Textured { texture: Texture }
+}
+
+/// A paint prepared for a pixel grid: the inverse transform and a colour table.
+priv struct Shader { field: Field, to_local: Transform, flat: Pixel, ramp: Vec<Pixel>, unit: f32 }
+
+const RAMP_SIZE: u64 = 1024
+
+priv fn shader_of(paint: Paint, t: Transform) -> Shader {
+    let clear = Pixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    let none = Shader { field: .Flat, to_local: Transform {}, flat: clear, ramp: [], unit: 1.0 }
+    let .Some(to_local) = t.inverse() else { return none }
+    // One device pixel measured in local units: textures use it for detail that ignores scale.
+    let unit = to_local.mean_scale()
+    match paint {
+        .Solid(c) => Shader { flat: premultiply(c), ..none }
+        .Linear { from, to, stops, mix } => {
+            let d = to.sub(from)
+            let len_sq = std.f32.max(dot(d, d), 1e-12)
+            Shader { field: .Linear { from, step: d.scaled(1.0 / len_sq) }, to_local, flat: clear, ramp: ramp_of(stops, mix), unit }
+        }
+        .Radial { center, radius, focus, stops, mix } => {
+            // A focus on or outside the circle has no solution everywhere, so it is pulled inside.
+            let r = std.f32.max(radius, 1e-6)
+            let away = focus.sub(center)
+            let inside = if away.length() > r * 0.99 { center.add(away.scaled(r * 0.99 / away.length())) } else { focus }
+            Shader { field: .Radial { focus: inside, delta: center.sub(inside), radius: r }, to_local, flat: clear, ramp: ramp_of(stops, mix), unit }
+        }
+        .Conic { center, start, stops, mix } => {
+            Shader { field: .Conic { center, start: start / 360.0 }, to_local, flat: clear, ramp: ramp_of(stops, mix), unit }
+        }
+        .Textured { texture, stops, mix } => {
+            Shader { field: .Textured { texture }, to_local, flat: clear, ramp: ramp_of(stops, mix), unit }
+        }
+    }
+}
+
+/// The paint at the centre of device pixel `(x, y)`.
+priv fn shade(s: Shader, x: u32, y: u32) -> Pixel {
+    if s.ramp.is_empty() { return s.flat }
+    let p = s.to_local.apply(Point.at(x.to_f32() + 0.5, y.to_f32() + 0.5))
+    let t = match s.field {
+        .Flat => 0.0f32
+        .Linear { from, step } => dot(p.sub(from), step)
+        .Radial { focus, delta, radius } => {
+            // Solve |p - focus - t * delta| = t * radius for the larger t.
+            let q = p.sub(focus)
+            let a = radius * radius - dot(delta, delta)
+            let b = dot(q, delta)
+            (-b + std.f32.max(b * b + a * dot(q, q), 0.0).sqrt()) / a
+        }
+        .Conic { center, start } => {
+            let turn = std.f32.atan2(p.y - center.y, p.x - center.x) / (2.0 * PI) - start
+            turn - turn.floor()
+        }
+        .Textured { texture } => texture.value(p.x, p.y, s.unit)
+    }
+    let at = std.f32.clamp(t, 0.0, 1.0) * (RAMP_SIZE - 1).to_f32()
+    let i = std.num.min(at.to_u64(), RAMP_SIZE - 2)
+    let f = at - i.to_f32()
+    let lo = s.ramp[i]
+    let hi = s.ramp[i + 1]
+    // Half a level of repeatable noise turns 8-bit banding into invisible grain.
+    let d = (hash01(x, y, 0) - 0.5) / 255.0
+    let a = std.f32.clamp(lo.a + (hi.a - lo.a) * f, 0.0, 1.0)
+    Pixel {
+        r: std.f32.clamp(lo.r + (hi.r - lo.r) * f + d * a, 0.0, a)
+        g: std.f32.clamp(lo.g + (hi.g - lo.g) * f + d * a, 0.0, a)
+        b: std.f32.clamp(lo.b + (hi.b - lo.b) * f + d * a, 0.0, a)
+        a
+    }
+}
+
+/// A well-mixed, platform-independent value in `0.0..1.0` for a pixel.
+priv fn hash01(x: u32, y: u32, seed: u32) -> f32 {
+    let h = x.wrapping_mul(0x8DA6B343) ^ y.wrapping_mul(0xD8163841) ^ seed.wrapping_mul(0xCB1AB31F)
+    h = (h ^ (h >> 16)).wrapping_mul(0x7FEB352D)
+    h = (h ^ (h >> 15)).wrapping_mul(0x846CA68B)
+    ((h ^ (h >> 16)) >> 8).to_f32() / 16777216.0
+}
+
+/// Samples the stops at even steps. Stops are used in order of position.
+priv fn ramp_of(stops: [Stop], mix: Mix) -> Vec<Pixel> {
+    let sorted = stops.to_vec()
+    sorted.sort_by { a, b => if a.at < b.at { Ordering.Less } else if a.at > b.at { .Greater } else { .Equal } }
+    if sorted.is_empty() { sorted.push(Stop { at: 0.0, color: Color.transparent() }) }
+    let out: Vec<Pixel> = Vec.with_capacity(RAMP_SIZE)
+    let k: u64 = 0
+    for i in 0..RAMP_SIZE {
+        let t = i.to_f32() / (RAMP_SIZE - 1).to_f32()
+        while k + 1 < sorted.len() && sorted[k + 1].at <= t { k += 1 }
+        let a = sorted[k]
+        if t <= a.at || k + 1 == sorted.len() {
+            out.push(premultiply(a.color))
+        } else {
+            let b = sorted[k + 1]
+            out.push(mix_colors(a.color, b.color, (t - a.at) / (b.at - a.at), mix))
+        }
+    }
+    out
+}
+
+/// Mixes premultiplied values, so fading to transparent never darkens the edge.
+priv fn mix_colors(a: Color, b: Color, t: f32, mix: Mix) -> Pixel {
+    let alpha = a.a + (b.a - a.a) * t
+    if alpha <= 0.0 { return premultiply(Color.transparent()) }
+    let p = to_mix(a, mix)
+    let q = to_mix(b, mix)
+    let wa = a.a * (1.0 - t) / alpha
+    let wb = b.a * t / alpha
+    let c = from_mix((p.0 * wa + q.0 * wb, p.1 * wa + q.1 * wb, p.2 * wa + q.2 * wb), mix)
+    premultiply(Color.rgba(c.0, c.1, c.2, alpha))
+}
+
+priv fn to_mix(c: Color, mix: Mix) -> (f32, f32, f32) {
+    match mix {
+        .Srgb => (c.r, c.g, c.b)
+        .Linear => (srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b))
+        .Oklab => oklab_of(srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b))
+    }
+}
+
+priv fn from_mix(v: (f32, f32, f32), mix: Mix) -> (f32, f32, f32) {
+    let l = match mix {
+        .Srgb => return v
+        .Linear => v
+        .Oklab => linear_of_oklab(v.0, v.1, v.2)
+    }
+    (linear_to_srgb(l.0), linear_to_srgb(l.1), linear_to_srgb(l.2))
+}
+
+priv fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.0031308 { std.f32.max(v, 0.0) * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+}
+
+priv fn oklab_of(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let l = (0.41222147 * r + 0.53633254 * g + 0.051445995 * b).cbrt()
+    let m = (0.2119035 * r + 0.6806995 * g + 0.10739696 * b).cbrt()
+    let s = (0.08830246 * r + 0.28171884 * g + 0.6299787 * b).cbrt()
+    (
+        0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+        1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+        0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+    )
+}
+
+priv fn linear_of_oklab(l: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let p = l + 0.39633778 * a + 0.21580376 * b
+    let q = l - 0.105561346 * a - 0.06385417 * b
+    let r = l - 0.08948418 * a - 1.2914855 * b
+    let x = p * p * p
+    let y = q * q * q
+    let z = r * r * r
+    (
+        4.0767417 * x - 3.3077116 * y + 0.23096994 * z,
+        -1.268438 * x + 2.6097574 * y - 0.34131938 * z,
+        -0.0041960863 * x - 0.7034186 * y + 1.7076147 * z,
+    )
+}

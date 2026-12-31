@@ -1,0 +1,10 @@
+// The MCP server writes agents' drawings here, one folder each under src/.
+Package {
+    name: "drawings"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "studio", source: .Path { path: "../studio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "visual", source: .Path { path: ".." }, caps: [.Fs, .Stdio] }
+    ]
+}

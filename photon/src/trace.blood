@@ -1,0 +1,294 @@
+namespace photon
+
+/// `samples` paths per pixel: 16 for a look, 256 to 2000 for a final image. Noise halves with
+/// four times the samples.
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub width: u32 = 960
+    pub height: u32 = 640
+    pub samples: u32 = 64
+    /// Surfaces one path may touch. Glass needs 8 or more.
+    pub bounces: u32 = 12
+    pub seed: u64 = 1
+    /// Limits the light one path adds after its first bounce, which removes stray bright dots and
+    /// a little true light. 0 keeps the result unbiased.
+    pub clamp: f32 = 12.0
+    /// A pixel stops early once its error is this share of its brightness: 0.02 clean, 0.05 a look.
+    /// 0 always takes all samples. Early stopping makes noisy pixels very slightly too dark.
+    pub tolerance: f32 = 0.0
+}
+
+/// Follows light backwards from the camera on all processor cores. The result depends only on the
+/// world and the options, never on the number of cores.
+pub fn World.render(w: World, options: RenderOptions) -> Film needs { std.tasks.Tasks } {
+    let bvh = Bvh.build(w)
+    let lens = w.camera.lens(options.width, options.height)
+    let row = options.width.to_u64()
+    let pixels: Vec<(V3, Guide)> = Vec.filled(row * options.height.to_u64(), (V3 {}, Guide { half: V3 {}, albedo: V3 {}, albedo_half: V3 {}, normal: V3 {}, depth: 0.0, samples: 0 }))
+    std.tasks.par_for_chunks_mut(mut pixels, row) { y, mut line => render_row(w, bvh, lens, options, y, mut line) }
+    Film { width: options.width, height: options.height, px: [p.0 for p in pixels], guides: [p.1 for p in pixels], exposure: w.camera.exposure }
+}
+
+/// Point `s` of a series that fills four dimensions evenly at every length (Roberts' R4), so that a
+/// pixel may stop at any sample.
+@overflow(wrap)
+priv fn even4(s: u32, shift: [u32; 4]) -> [f32; 4] {
+    let step = [3679390609u32, 3152041523, 2700274805, 2313257605]
+    let out: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 { out[i] = ((shift[i] + s * step[i]) >> 8).to_f32() / 16777216.0 }
+    out
+}
+
+/// Samples between two looks at how noisy a pixel still is.
+priv const ROUND: u32 = 16
+
+priv fn render_row(w: World, bvh: Bvh, lens: Lens, options: RenderOptions, y: u64, mut row: [(V3, Guide)]) {
+    for x in 0..row.len() {
+        let pixel = y * options.width.to_u64() + x
+        let jumble = Rng.seeded(pixel, 0xFFFFFFFF, options.seed)
+        let shift = [(jumble.next() * 16777216.0).to_u32() << 8, (jumble.next() * 16777216.0).to_u32() << 8, (jumble.next() * 16777216.0).to_u32() << 8, (jumble.next() * 16777216.0).to_u32() << 8]
+        let sum = V3 {}
+        let half = V3 {}
+        let seen = Sight { albedo: V3 {}, normal: V3 {}, depth: 0.0 }
+        let albedo_half = V3 {}
+        let squares: f32 = 0.0
+        let n: u32 = 0
+        while n < options.samples {
+            let r = Rng.seeded(pixel, n.to_u64(), options.seed)
+            let e = even4(n, shift)
+            let (o, d) = lens.ray((x.to_f32() + e[0]) / options.width.to_f32(), (y.to_f32() + e[1]) / options.height.to_f32(), e[2], e[3])
+            let before = seen.albedo
+            let v = follow(w, bvh, o, d, options, mut r, mut seen)
+            sum = sum.add(v)
+            let l = std.f32.min(v.luma(), 4.0)
+            squares += l * l
+            if n % 2 == 0 {
+                half = half.add(v)
+                albedo_half = albedo_half.add(seen.albedo.sub(before))
+            }
+            n += 1
+            if options.tolerance > 0.0 && n % ROUND == 0 && n >= ROUND * 2 {
+                let mean = sum.luma() / n.to_f32()
+                let spread = std.f32.max(squares / n.to_f32() - mean * mean, 0.0)
+                if (spread / n.to_f32()).sqrt() < options.tolerance * (mean + 0.05) { break }
+            }
+        }
+        let k = 1.0 / n.to_f32()
+        let h = 1.0 / ((n + 1) / 2).to_f32()
+        row[x] = (sum.scaled(k), Guide { half: half.scaled(h), albedo: seen.albedo.scaled(k), albedo_half: albedo_half.scaled(h), normal: seen.normal.scaled(k), depth: seen.depth * k, samples: n })
+    }
+}
+
+/// Sums over a pixel's samples of what the camera saw first.
+@derive(Copy)
+struct Sight { albedo: V3, normal: V3, depth: f32 }
+
+/// The light that arrives at `o` from direction `d`.
+priv fn follow(w: World, bvh: Bvh, from: V3, towards: V3, options: RenderOptions, mut r: Rng, mut seen: Sight) -> V3 {
+    let o = from
+    let d = towards
+    let sum = V3 {}
+    let share = v3(1.0, 1.0, 1.0)
+    let density: f32 = 0.0
+    let exact = true
+    for depth in 0..options.bounces + 1 {
+        let h = bvh.hit(w, o, d, 0.0, std.f32.INFINITY)
+        if depth == 0 {
+            if w.haze is .Some(air) {
+                let clear = if h.prim == NOTHING { 0.0 } else { std.f32.exp2(-h.t / air.half) }
+                sum = air.color.scaled(1.0 - clear)
+                share = v3(clear, clear, clear)
+            }
+            seen.depth += std.f32.min(h.t, 1e6)
+        }
+        if h.prim == NOTHING {
+            if depth == 0 { seen.albedo = seen.albedo.add(v3(1.0, 1.0, 1.0)) }
+            return sum.add(limited(share.mul(sky_light(w.sky, d, exact)), depth, options.clamp))
+        }
+        let s = spot_at(w, h, o, d)
+        if s.fiber > 0.0 {
+            if depth == options.bounces { return sum }
+            let first = w.hairs[h.prim.to_u64() - w.tris.len() - w.balls.len()]
+            let f = finish_hair(s.n, d, s.across, first.color)
+            if depth == 0 { seen.note(first.color, s.n) }
+            sum = sum.add(limited(share.mul(aimed(w, bvh, s, f, mut r)), depth + 1, options.clamp))
+            let .Some(b) = f.sample(true, mut r) else { return sum }
+            share = share.mul(b.weight)
+            density = b.density
+            exact = false
+            if depth >= 3 {
+                let keep = std.f32.min(std.f32.max(share.x, std.f32.max(share.y, share.z)), 0.97)
+                if r.next() >= keep { return sum }
+                share = share.scaled(1.0 / keep)
+            }
+            o = s.leave(b.to)
+            d = b.to
+            continue
+        }
+        let m = w.materials[s.material.to_u64()]
+        if !s.front && m.transmission > 0.0 {
+            share = share.mul(v3((-m.absorb.x * h.t).exp(), (-m.absorb.y * h.t).exp(), (-m.absorb.z * h.t).exp()))
+        }
+        if s.panel != NOT_A_PANEL {
+            if !s.front { return sum }
+            let p = w.panels[s.panel.to_u64()]
+            let other = h.t * h.t / (std.f32.max(-d.dot(p.n), 1e-6) * p.area * light_count(w))
+            // The same light could have been found by aiming at it; share the credit.
+            let k = if exact { 1.0 } else { density / (density + other) }
+            return sum.add(limited(share.mul(p.glow).scaled(k), depth, options.clamp))
+        }
+        sum = sum.add(limited(share.mul(m.glow), depth, options.clamp))
+        if depth == options.bounces { return sum }
+        let f = finish_at(w, m, s, d)
+        if depth == 0 { seen.note(f.tint, f.n) }
+        if m.flesh.luma() > 0.0 && s.front {
+            // Either the light glances off the skin, or it wanders below and comes out elsewhere.
+            let glance = std.f32.max(f.pick_shine, f.pick_coat)
+            if r.next() >= glance {
+                let under = f.body.scaled((1.0 - f.coat * fresnel1(0.04, -d.dot(f.n))) / (1.0 - glance))
+                let .Some((at, tint)) = wander(w, bvh, s, f.tint, m.flesh, mut r) else { return sum }
+                // `body` already holds the colour once; the walk brings it again.
+                share = share.mul(v3(under.x / std.f32.max(f.tint.x, 1e-3), under.y / std.f32.max(f.tint.y, 1e-3), under.z / std.f32.max(f.tint.z, 1e-3))).mul(tint)
+                let out = chalk(at.n)
+                sum = sum.add(limited(share.mul(aimed(w, bvh, at, out, mut r)), depth + 1, options.clamp))
+                let .Some(b) = out.sample(true, mut r) else { return sum }
+                density = b.density
+                exact = false
+                o = lifted(at.p, at.flat, b.to)
+                d = b.to
+                continue
+            }
+            share = share.scaled(1.0 / glance)
+            f.body = V3 {}
+            f.pick_shine = 1.0
+            if f.pick_coat > 0.0 { f.pick_coat = std.f32.clamp(f.pick_coat, 0.3, 0.7) }
+        }
+        if m.transmission < 1.0 { sum = sum.add(limited(share.mul(aimed(w, bvh, s, f, mut r)), depth + 1, options.clamp)) }
+        let .Some(b) = f.sample(s.front, mut r) else { return sum }
+        // A smooth or bumped normal may send light through a solid surface.
+        if m.transmission == 0.0 && !s.open_to(b.to) { return sum }
+        share = share.mul(b.weight)
+        density = b.density
+        exact = b.exact
+        if depth >= 3 {
+            let keep = std.f32.min(std.f32.max(share.x, std.f32.max(share.y, share.z)), 0.97)
+            if r.next() >= keep { return sum }
+            share = share.scaled(1.0 / keep)
+        }
+        o = lifted(s.p, s.flat, b.to)
+        d = b.to
+    }
+    sum
+}
+
+/// Follows light that has entered skin until it leaves again. `flesh` is how far light of each
+/// colour spreads; `tint` is the colour the skin shows as a whole (inverted as in Chiang 2016).
+priv fn wander(w: World, bvh: Bvh, s: Spot, tint: V3, flesh: V3, mut r: Rng) -> Option<(Spot, V3)> {
+    let (bx, dx) = under_skin(tint.x, flesh.x)
+    let (by, dy) = under_skin(tint.y, flesh.y)
+    let (bz, dz) = under_skin(tint.z, flesh.z)
+    let back = v3(bx, by, bz)
+    let dense = v3(dx, dy, dz)
+    let (x, y) = frame_of(s.flat)
+    let (a, b) = disk(r.next(), r.next())
+    let d = x.scaled(a).add(y.scaled(b)).sub(s.flat.scaled(std.f32.max(1.0 - a * a - b * b, 1e-4).sqrt())).unit()
+    let o = lifted(s.p, s.flat, d)
+    let share = v3(1.0, 1.0, 1.0)
+    for step in 0..256u32 {
+        // Choose the step for one colour, then weigh it for all three.
+        let total = share.x + share.y + share.z
+        let c = r.next() * total
+        let k = if c < share.x { dense.x } else if c < share.x + share.y { dense.y } else { dense.z }
+        let far = -std.f32.max(1.0 - r.next(), 1e-7).ln() / k
+        let h = bvh.solid(w, o, d, far)
+        let t = if h.prim == NOTHING { far } else { h.t }
+        let left = v3((-dense.x * t).exp(), (-dense.y * t).exp(), (-dense.z * t).exp())
+        if h.prim != NOTHING {
+            let at = spot_at(w, h, o, d)
+            let chance = left.dot(share) / total
+            share = share.mul(left).scaled(1.0 / std.f32.max(chance, 1e-12))
+            // Seen from inside: turn it round to face the open air.
+            if at.front { return .None }
+            at.n = at.n.scaled(-1.0)
+            at.flat = at.flat.scaled(-1.0)
+            return .Some((at, share))
+        }
+        let v = left.mul(dense)
+        share = share.mul(v).mul(back).scaled(1.0 / std.f32.max(v.dot(share) / total, 1e-12))
+        if step > 6 {
+            let keep = std.f32.min(std.f32.max(share.x, std.f32.max(share.y, share.z)), 0.99)
+            if r.next() >= keep { return .None }
+            share = share.scaled(1.0 / keep)
+        }
+        o = o.add(d.scaled(t))
+        let up = r.next() * 2.0 - 1.0
+        let (sn, cs) = (std.f32.TAU * r.next()).sin_cos()
+        let wide = (1.0 - up * up).sqrt()
+        d = v3(wide * cs, wide * sn, up)
+    }
+    .None
+}
+
+/// How much one scattering keeps, and how many there are per unit of length.
+priv fn under_skin(tint: f32, reach: f32) -> (f32, f32) {
+    let a = std.f32.clamp(tint, 0.0, 0.9999)
+    let k = 1.9 - a + 3.5 * (a - 0.8) * (a - 0.8)
+    (1.0 - (-5.09406 * a + 2.61188 * a * a - 4.31805 * a * a * a).exp(), 1.0 / (std.f32.max(reach, 1e-5) * k))
+}
+
+fn Sight.note(mut s: Sight, albedo: V3, normal: V3) {
+    s.albedo = s.albedo.add(albedo)
+    s.normal = s.normal.add(normal)
+}
+
+priv fn limited(v: V3, depth: u32, most: f32) -> V3 {
+    if !v.is_finite() { return V3 {} }
+    let l = v.luma()
+    if depth <= 1 || most <= 0.0 || l <= most { v } else { v.scaled(most / l) }
+}
+
+priv fn light_count(w: World) -> f32 { w.panels.len().to_f32() + (if w.sky.sun.is_some() { 1.0 } else { 0.0 }) }
+
+/// Light from one lamp chosen at random, if nothing stands in the way.
+priv fn aimed(w: World, bvh: Bvh, s: Spot, f: Finish, mut r: Rng) -> V3 {
+    let count = light_count(w)
+    if count == 0.0 { return V3 {} }
+    let pick = std.f32.min(r.next() * count, count - 1.0 + 0.9999).to_u64()
+    let r1 = r.next()
+    let r2 = r.next()
+    if pick < w.panels.len() {
+        let p = w.panels[pick]
+        let v = p.corner.add(p.u.scaled(r1)).add(p.v.scaled(r2)).sub(s.p)
+        let distance = v.length()
+        let to = v.scaled(1.0 / distance)
+        let facing = -to.dot(p.n)
+        if facing <= 0.0 || !s.open_to(to) { return V3 {} }
+        let (value, density) = f.weigh(to)
+        if value.luma() <= 0.0 || bvh.blocked(w, s.leave(to), to, 0.0, distance * 0.9995) { return V3 {} }
+        let chance = distance * distance / (facing * p.area * count)
+        return value.mul(p.glow).scaled(1.0 / (chance + density))
+    }
+    let .Some(sun) = w.sky.sun else { return V3 {} }
+    let axis = sun.towards.unit()
+    let (x, y) = frame_of(axis)
+    let (a, b) = disk(r1, r2)
+    let k = (sun.radius_degrees * std.f32.PI / 180.0).tan()
+    let to = axis.add(x.scaled(a * k)).add(y.scaled(b * k)).unit()
+    if !s.open_to(to) { return V3 {} }
+    let (value, _) = f.weigh(to)
+    if value.luma() <= 0.0 || bvh.blocked(w, s.leave(to), to, 0.0, std.f32.INFINITY) { return V3 {} }
+    value.mul(sun.strength).scaled(count)
+}
+
+/// The sun's own disc only counts for paths that could not have aimed at it.
+priv fn sky_light(s: Sky, d: V3, exact: bool) -> V3 {
+    let k = std.f32.clamp(d.y, -1.0, 1.0)
+    let c = if k >= 0.0 { s.horizon.lerp(s.zenith, k.sqrt()) } else { s.horizon.lerp(s.ground, std.f32.min(-k * 8.0, 1.0)) }
+    if exact {
+        if s.sun is .Some(sun) {
+            let edge = (sun.radius_degrees * std.f32.PI / 180.0).sin()
+            if d.dot(sun.towards.unit()) > (1.0 - edge * edge).sqrt() { c = c.add(sun.strength.scaled(1.0 / (std.f32.PI * edge * edge))) }
+        }
+    }
+    c
+}

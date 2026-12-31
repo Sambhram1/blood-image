@@ -1,0 +1,37 @@
+/// Material check: every kind of surface under the same two lamps. One unit is one centimetre.
+namespace scenes.materials
+
+pub fn build() -> photon.World {
+    let w = photon.World.new()
+    let cloth = w.material(photon.Material.plain(photon.color(0x8E9094), 0.9))
+    w.add("backdrop", photon.Mesh.ribbon([(60.0, 0.0), (-16.0, 0.0), (-20.0, 0.6), (-23.0, 2.5), (-25.0, 6.0), (-26.0, 12.0), (-26.0, 60.0)], 160.0), cloth, photon.Place {})
+    let row = [
+        photon.Material.metal(photon.v3(1.0, 0.71, 0.32), 0.12)
+        photon.Material.metal(photon.v3(0.95, 0.64, 0.54), 0.4)
+        photon.Material.metal(photon.v3(0.92, 0.92, 0.93), 0.0)
+        photon.Material.glass(photon.v3(0.98, 0.985, 0.98), 1.5)
+        photon.Material { base: .Plain(photon.v3(1.0, 1.0, 1.0)), transmission: 1.0, roughness: 0.4 }
+        photon.Material { base: .Plain(photon.color(0xA3161C)), roughness: 0.5, coat: 1.0 }
+        photon.Material { base: .Wood { early: photon.color(0xC08A55), late: photon.color(0x6B3D1E), scale: 3.0 }, roughness: 0.45 }
+        photon.Material { base: .Marble { base: photon.color(0xE9E4DC), vein: photon.color(0x54504C), scale: 4.0 }, roughness: 0.12 }
+        photon.Material { base: .Plain(photon.color(0x2E6E8E)), roughness: 0.7 }
+        photon.Material { base: .Mottled { a: photon.color(0xB5562E), b: photon.color(0x7C3218), scale: 1.2 }, roughness: 0.85, bump: 0.35, bump_scale: 0.5 }
+    ]
+    for i in 0..row.len() {
+        let x = ((i % 5).to_f32() - 2.0) * 4.8 + (if i < 5 { 1.2f32 } else { -1.2 })
+        let back = if i < 5 { 1.0f32 } else { 0.0 }
+        let id = w.material(row[i].clone())
+        w.ball("ball ${i}", photon.v3(x, 2.0, back * -6.5 + 2.0), 2.0, id)
+    }
+    w.softbox(photon.v3(-16.0, 20.0, 12.0), photon.V3 {}, 12.0, 12.0, photon.v3(11.0, 10.6, 10.0))
+    w.softbox(photon.v3(20.0, 12.0, -4.0), photon.V3 {}, 5.0, 14.0, photon.v3(8.0, 8.4, 9.0))
+    let dim = photon.v3(0.12, 0.12, 0.13)
+    w.sky = photon.Sky { zenith: dim, horizon: dim, ground: dim }
+    w.camera = photon.Camera { exposure: 0.6, at: photon.v3(0.0, 25.0, 35.0), look_at: photon.v3(0.0, 1.2, -1.5), focal_mm: 58.0, f_stop: 16.0, unit_mm: 10.0 }
+    w
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let w = build()
+    provide { std.tasks.PoolTasks, std.Unsafe, photon_gpu.Library, photon_gpu.Cl } { scenes.shoot(w, "materials", 1200, 750)? }
+}

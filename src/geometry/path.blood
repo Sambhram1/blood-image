@@ -1,0 +1,206 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub enum Segment {
+    Move(Point)
+    Line(Point)
+    Quad(Point, Point)
+    Cubic(Point, Point, Point)
+    Close
+}
+
+/// A sequence of contours. Shapes start at their first `move_to`; `close` joins back to it.
+@derive(Eq, Show)
+pub struct Path { priv segments: Vec<Segment> }
+
+/// Control-point distance that makes four cubics approximate a circle to 0.03%.
+const ARC_KAPPA: f32 = 0.5522848
+
+pub fn Path.new() -> Path { Path { segments: [] } }
+
+pub fn Path.segments(p: Path) -> [Segment] { p.segments.view_of() }
+
+pub fn Path.is_empty(p: Path) -> bool { p.segments.is_empty() }
+
+pub fn Path.move_to(mut p: Path, x: f32, y: f32) { p.segments.push(.Move(Point.at(x, y))) }
+
+pub fn Path.line_to(mut p: Path, x: f32, y: f32) { p.segments.push(.Line(Point.at(x, y))) }
+
+pub fn Path.quad_to(mut p: Path, cx: f32, cy: f32, x: f32, y: f32) {
+    p.segments.push(.Quad(Point.at(cx, cy), Point.at(x, y)))
+}
+
+pub fn Path.cubic_to(mut p: Path, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+    p.segments.push(.Cubic(Point.at(c1x, c1y), Point.at(c2x, c2y), Point.at(x, y)))
+}
+
+pub fn Path.close(mut p: Path) { p.segments.push(.Close) }
+
+/// Adds every contour of `other`, so one fill can hold holes or several shapes.
+pub fn Path.append(mut p: Path, other: Path) {
+    for s in other.segments { p.segments.push(s) }
+}
+
+/// Adds a circular arc, joined by a line to the current contour or starting one.
+/// Angles are degrees clockwise from the positive x axis.
+pub fn Path.arc(mut p: Path, center: Point, radius: f32, start: f32, sweep: f32) {
+    let steps = (sweep.abs() / 90.0).ceil().to_u32()
+    if steps == 0 { return }
+    let step = radians(sweep / steps.to_f32())
+    let k = 4.0 / 3.0 * (step / 4.0).tan() * radius
+    let angle = radians(start)
+    let (s0, c0) = angle.sin_cos()
+    let from = Point.at(center.x + radius * c0, center.y + radius * s0)
+    if p.is_empty() || p.segments[p.segments.len() - 1] is .Close {
+        p.move_to(from.x, from.y)
+    } else {
+        p.line_to(from.x, from.y)
+    }
+    for _ in 0..steps {
+        let (sa, ca) = angle.sin_cos()
+        angle += step
+        let (sb, cb) = angle.sin_cos()
+        p.cubic_to(
+            center.x + radius * ca - k * sa, center.y + radius * sa + k * ca,
+            center.x + radius * cb + k * sb, center.y + radius * sb - k * cb,
+            center.x + radius * cb, center.y + radius * sb,
+        )
+    }
+}
+
+pub fn Path.line(x0: f32, y0: f32, x1: f32, y1: f32) -> Path {
+    let p = Path.new()
+    p.move_to(x0, y0)
+    p.line_to(x1, y1)
+    p
+}
+
+pub fn Path.rect(r: Rect) -> Path {
+    Path.polygon([Point.at(r.x, r.y), Point.at(r.right(), r.y), Point.at(r.right(), r.bottom()), Point.at(r.x, r.bottom())])
+}
+
+/// A rectangle with equal corners; the radius is capped at half the shorter side.
+pub fn Path.rounded_rect(r: Rect, radius: f32) -> Path { Path.rounded_rect_each(r, radius, radius, radius, radius) }
+
+/// Corner radii in order: top-left, top-right, bottom-right, bottom-left.
+pub fn Path.rounded_rect_each(r: Rect, tl: f32, tr: f32, br: f32, bl: f32) -> Path {
+    let most = std.f32.max(std.f32.min(r.w, r.h) / 2.0, 0.0)
+    let a = std.f32.clamp(tl, 0.0, most)
+    let b = std.f32.clamp(tr, 0.0, most)
+    let c = std.f32.clamp(br, 0.0, most)
+    let d = std.f32.clamp(bl, 0.0, most)
+    let k = 1.0 - ARC_KAPPA
+    let p = Path.new()
+    p.move_to(r.x + a, r.y)
+    p.line_to(r.right() - b, r.y)
+    p.cubic_to(r.right() - b * k, r.y, r.right(), r.y + b * k, r.right(), r.y + b)
+    p.line_to(r.right(), r.bottom() - c)
+    p.cubic_to(r.right(), r.bottom() - c * k, r.right() - c * k, r.bottom(), r.right() - c, r.bottom())
+    p.line_to(r.x + d, r.bottom())
+    p.cubic_to(r.x + d * k, r.bottom(), r.x, r.bottom() - d * k, r.x, r.bottom() - d)
+    p.line_to(r.x, r.y + a)
+    p.cubic_to(r.x, r.y + a * k, r.x + a * k, r.y, r.x + a, r.y)
+    p.close()
+    p
+}
+
+pub fn Path.circle(x: f32, y: f32, radius: f32) -> Path { Path.ellipse(x, y, radius, radius) }
+
+pub fn Path.ellipse(x: f32, y: f32, rx: f32, ry: f32) -> Path {
+    let kx = rx * ARC_KAPPA
+    let ky = ry * ARC_KAPPA
+    let p = Path.new()
+    p.move_to(x + rx, y)
+    p.cubic_to(x + rx, y + ky, x + kx, y + ry, x, y + ry)
+    p.cubic_to(x - kx, y + ry, x - rx, y + ky, x - rx, y)
+    p.cubic_to(x - rx, y - ky, x - kx, y - ry, x, y - ry)
+    p.cubic_to(x + kx, y - ry, x + rx, y - ky, x + rx, y)
+    p.close()
+    p
+}
+
+/// A closed ring between two radii, drawn as a filled shape.
+pub fn Path.ring(x: f32, y: f32, outer: f32, inner: f32) -> Path {
+    let p = Path.circle(x, y, outer)
+    p.append(Path.circle(x, y, inner).transformed(Transform.move_by(-x, 0.0).scale(-1.0, 1.0).translate(x, 0.0)))
+    p
+}
+
+/// A pie slice, or a donut slice when `inner > 0`. Degrees clockwise from the positive x axis.
+pub fn Path.wedge(center: Point, outer: f32, inner: f32, start: f32, sweep: f32) -> Path {
+    let p = Path.new()
+    p.arc(center, outer, start, sweep)
+    if inner > 0.0 { p.arc(center, inner, start + sweep, -sweep) } else { p.line_to(center.x, center.y) }
+    p.close()
+    p
+}
+
+pub fn Path.polygon(points: [Point]) -> Path {
+    let p = Path.polyline(points)
+    if points.len() > 0 { p.close() }
+    p
+}
+
+pub fn Path.polyline(points: [Point]) -> Path {
+    let p = Path.new()
+    for i in 0..points.len() {
+        if i == 0 { p.move_to(points[i].x, points[i].y) } else { p.line_to(points[i].x, points[i].y) }
+    }
+    p
+}
+
+/// A smooth Catmull-Rom curve through every point.
+pub fn Path.spline(points: [Point]) -> Path {
+    let p = Path.new()
+    let n = points.len()
+    if n == 0 { return p }
+    p.move_to(points[0].x, points[0].y)
+    for i in 1..n {
+        let from = points[i - 1]
+        let to = points[i]
+        let before = if i >= 2 { points[i - 2] } else { from }
+        let after = if i + 1 < n { points[i + 1] } else { to }
+        let c1 = from.add(to.sub(before).scaled(1.0 / 6.0))
+        let c2 = to.sub(after.sub(from).scaled(1.0 / 6.0))
+        p.cubic_to(c1.x, c1.y, c2.x, c2.y, to.x, to.y)
+    }
+    p
+}
+
+/// A regular polygon with its first corner at the top.
+pub fn Path.regular(x: f32, y: f32, radius: f32, sides: u32) -> Path { Path.star(x, y, radius, radius, sides) }
+
+/// A star alternating `outer` and `inner` radii; equal radii give a regular `points`-gon.
+pub fn Path.star(x: f32, y: f32, outer: f32, inner: f32, points: u32) -> Path {
+    let corners: Vec<Point> = []
+    let step = PI / points.to_f32()
+    for i in 0..points {
+        let angle = 2.0 * step * i.to_f32() - PI / 2.0
+        let (s, c) = angle.sin_cos()
+        corners.push(Point.at(x + outer * c, y + outer * s))
+        if inner != outer {
+            let (si, ci) = (angle + step).sin_cos()
+            corners.push(Point.at(x + inner * ci, y + inner * si))
+        }
+    }
+    Path.polygon(corners)
+}
+
+pub fn Path.transformed(p: Path, t: Transform) -> Path {
+    let out = Path.new()
+    for s in p.segments {
+        out.segments.push(match s {
+            .Move(a) => Segment.Move(t.apply(a))
+            .Line(a) => .Line(t.apply(a))
+            .Quad(a, b) => .Quad(t.apply(a), t.apply(b))
+            .Cubic(a, b, c) => .Cubic(t.apply(a), t.apply(b), t.apply(c))
+            .Close => .Close
+        })
+    }
+    out
+}
+
+/// The upright box around the drawn curve (not its control points); `.None` when empty.
+pub fn Path.bounds(p: Path) -> Option<Rect> {
+    flatten(p, Transform {}, 0.05).bounds()
+}

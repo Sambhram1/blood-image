@@ -1,0 +1,74 @@
+namespace visual
+
+/// One font file, parsed far enough to choose it and kern it.
+pub struct Font {
+    priv family: str
+    priv weight: u32
+    priv italic: bool
+    priv bytes: Vec<u8>
+    priv kerning: Kerning
+}
+
+/// The fonts a scene may use. Nothing is looked up on the system, so output does not depend on
+/// what a machine has installed.
+pub struct Fonts { priv items: Vec<Font> }
+
+pub fn Fonts.new() -> Fonts { Fonts { items: [] } }
+
+/// Loads every `.ttf` in a folder. OpenType files with CFF outlines are not supported yet.
+pub fn Fonts.load(folder: str) -> Fonts needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.ends_with(".ttf")]
+    names.sort()
+    let fonts = Fonts.new()
+    for name in names { fonts.add(name, std.sys.Fs.read(std.path.join(folder, name))?)? }
+    if fonts.items.is_empty() { fail .NoFonts { folder: folder.clone() } }
+    fonts
+}
+
+/// Adds a font from memory. `label` names it in errors.
+pub fn Fonts.add(mut f: Fonts, label: str, move bytes: Vec<u8>) fails { Error } {
+    let font = try { read_font(bytes)? } catch {
+        text.font.Error { .. } => .None
+    }
+    let .Some(found) = font else { fail .BadFont { file: label.clone() } }
+    f.items.push(Font { family: found.0.clone(), weight: found.1, italic: found.2, bytes, kerning: found.3.clone() })
+}
+
+/// Family, weight, italic and kerning; `.None` when the outlines are not TrueType.
+priv fn read_font(bytes: [u8]) -> Option<(str, u32, bool, Kerning)> fails { text.font.Error } {
+    let face = text.font.Face.from_bytes(bytes)?
+    if !(face.outline_format() is .TrueType) { return .None }
+    // Name 16 is the typographic family; name 1 may carry the weight in it.
+    let family = face.name(16) ?? (face.family_name() ?? "")
+    let os2 = table_of(face, b"OS/2")
+    .Some((family, be16(os2, 4).to_u32(), be16(os2, 62) & 1 == 1, read_kerning(table_of(face, b"GPOS"))))
+}
+
+priv fn table_of(face: text.font.Face, tag: [u8; 4]) -> [u8] from { face } {
+    if face.table_bytes(text.font.Tag.from_bytes(tag)) is .Some(t) { t } else { b"" }
+}
+
+/// Every family with its weights, for example `Inter 300 400 700`.
+pub fn Fonts.describe(f: Fonts) -> Vec<str> {
+    let out: Vec<str> = []
+    for font in f.items { out.push("${font.family} ${font.weight}${if font.italic { " italic" } else { "" }}") }
+    out
+}
+
+/// The closest weight within the family, preferring the requested slant.
+priv fn pick_font(f: Fonts, style: TextStyle) -> u64 fails { Error } {
+    let best: Option<u64> = .None
+    let best_cost: u32 = 0
+    for i in 0..f.items.len() {
+        let font = f.items[i]
+        if !std.text.eq_ignore_ascii_case(font.family, style.family) { continue }
+        let gap = if font.weight > style.weight { font.weight - style.weight } else { style.weight - font.weight }
+        let cost = gap + (if font.italic == style.italic { 0u32 } else { 10000 })
+        if best.is_none() || cost < best_cost {
+            best = .Some(i)
+            best_cost = cost
+        }
+    }
+    let .Some(i) = best else { fail .UnknownFamily { family: style.family.clone(), available: std.text.join(f.describe(), ", ") } }
+    i
+}

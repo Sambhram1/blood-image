@@ -1,0 +1,44 @@
+namespace visual
+
+priv fn reason_of(data: str) -> str {
+    match try Path.svg(data) {
+        .Ok(_) => "ok"
+        .Err(.InvalidPath { at, reason }) => "$at: $reason"
+        .Err(_) => "other"
+    }
+}
+
+test "absolute and relative commands describe the same square" {
+    let a = Path.svg("M10 10 H90 V90 H10 Z")?
+    assert(a == Path.svg("m10,10 h80v80h-80z")?)
+    assert(a.bounds() == .Some(Rect.new(10.0, 10.0, 80.0, 80.0)))
+}
+
+test "numbers may run together and use exponents" {
+    assert(Path.svg("M.5.5L1e1-2")? == Path.svg("M 0.5 0.5 L 10 -2")?)
+}
+
+test "smooth curves mirror the previous control point, and only after a curve" {
+    assert(Path.svg("M0 0 C0 10 10 10 10 0 S20 -10 20 0")? == Path.svg("M0 0 C0 10 10 10 10 0 C10 -10 20 -10 20 0")?)
+    assert(Path.svg("M0 0 L10 0 S20 -10 20 0")? == Path.svg("M0 0 L10 0 C10 0 20 -10 20 0")?)
+}
+
+test "a half-circle arc bulges to the side its sweep flag asks for" {
+    let up = Path.svg("M0 0 A50 50 0 0 1 100 0")?.bounds() ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    let down = Path.svg("M0 0 a50 50 0 00100 0")?.bounds() ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert((up.y + 50.0).abs() < 0.1 && up.bottom().abs() < 0.1)
+    assert(down.y.abs() < 0.1 && (down.bottom() - 50.0).abs() < 0.1)
+}
+
+test "an arc whose radii are too small grows to reach its end" {
+    let b = Path.svg("M0 0 A1 1 0 0 1 100 0")?.bounds() ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert((b.h - 50.0).abs() < 0.1)
+}
+
+test "bad path data says where it went wrong" {
+    assert(reason_of("L10 10") == "1: path data must start with M or m")
+    assert(reason_of("M10") == "3: expected a number")
+    assert(reason_of("M1 1 X2") == "5: unknown command")
+    assert(reason_of("M0 0 A5 5 0 2 0 9 9") == "12: an arc flag must be 0 or 1")
+    assert(reason_of("M0 0 Z 5 5") == "7: expected a command letter")
+}

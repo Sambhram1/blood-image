@@ -1,0 +1,51 @@
+namespace visual
+
+/// `hue` in degrees; `saturation` and `lightness` in `0.0..=1.0`.
+pub fn Color.hsl(hue: f32, saturation: f32, lightness: f32) -> Color {
+    let l = unit(lightness)
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * unit(saturation)
+    hue_color(hue, chroma, l - chroma / 2.0)
+}
+
+/// `hue` in degrees; `saturation` and `value` in `0.0..=1.0`.
+pub fn Color.hsv(hue: f32, saturation: f32, value: f32) -> Color {
+    let v = unit(value)
+    let chroma = v * unit(saturation)
+    hue_color(hue, chroma, v - chroma)
+}
+
+/// `(hue in degrees, saturation, lightness)`. Greys report hue 0.
+pub fn Color.to_hsl(c: Color) -> (f32, f32, f32) {
+    let hi = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    let lo = std.f32.min(c.r, std.f32.min(c.g, c.b))
+    let d = hi - lo
+    let l = (hi + lo) / 2.0
+    if d <= 0.0 { return (0.0, 0.0, l) }
+    let sector = if hi == c.r { (c.g - c.b) / d } else if hi == c.g { (c.b - c.r) / d + 2.0 } else { (c.r - c.g) / d + 4.0 }
+    let hue = sector * 60.0
+    (if hue < 0.0 { hue + 360.0 } else { hue }, d / (1.0 - (2.0 * l - 1.0).abs()), l)
+}
+
+/// Mixes towards `other` in Oklab: 0 keeps `c`, 1 gives `other`.
+pub fn Color.mix(c: Color, other: Color, amount: f32) -> Color {
+    let p = mix_colors(c, other, unit(amount), .Oklab)
+    if p.a <= 0.0 { Color.transparent() } else { Color.rgba(p.r / p.a, p.g / p.a, p.b / p.a, p.a) }
+}
+
+/// WCAG contrast ratio of two opaque colours, `1.0..=21.0`; body text wants 4.5 or more.
+pub fn Color.contrast(a: Color, b: Color) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+
+priv fn luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+}
+
+priv fn hue_color(hue: f32, chroma: f32, base: f32) -> Color {
+    let h = (hue / 360.0 - (hue / 360.0).floor()) * 6.0
+    let x = chroma * (1.0 - (h - (h / 2.0).floor() * 2.0 - 1.0).abs())
+    let rgb: (f32, f32, f32) = if h < 1.0 { (chroma, x, 0.0) } else if h < 2.0 { (x, chroma, 0.0) } else if h < 3.0 { (0.0, chroma, x) } else if h < 4.0 { (0.0, x, chroma) } else if h < 5.0 { (x, 0.0, chroma) } else { (chroma, 0.0, x) }
+    Color.rgb(rgb.0 + base, rgb.1 + base, rgb.2 + base)
+}

@@ -1,0 +1,173 @@
+namespace drawings.system_clock
+
+priv const CX: f32 = 960.0
+
+priv const CY: f32 = 485.0
+
+priv const RIM: f32 = 400.0
+
+priv const DIAL: f32 = 326.0
+
+priv const INK: u32 = 0x0A0A0A
+
+priv const RED: u32 = 0xFF2A1F
+
+/// The point `r` from the centre in direction `turn`, in degrees clockwise from 12 o'clock.
+priv fn at(turn: f32, r: f32) -> visual.Point {
+    let (s, c) = (turn * 0.017453293).sin_cos()
+    visual.Point.at(CX + r * s, CY - r * c)
+}
+
+priv fn chance(x: f32, y: f32, seed: u32) -> f32 { visual.Texture { kind: .Grain, seed }.value(x + 0.5, y + 0.5, 1.0) }
+
+priv fn bump(v: f32, center: f32, width: f32) -> f32 {
+    let k = (v - center) / width
+    (-k * k).exp()
+}
+
+/// Brightness of the turned metal: a polished outer edge, a flat band and a bevel down to the dial.
+priv fn metal(turn: f32, r: f32) -> f32 {
+    let a = turn * 0.017453293
+    let sheen = 0.5 + 0.5 * (2.0 * (a + 0.75)).cos()
+    let lit = 0.5 + 0.5 * (a + 0.75).cos()
+    let t = if r > 380.0 { 0.12 + 0.85 * lit * bump(r, 390.0, 7.0) + 0.25 * sheen } else if r > 348.0 { 0.10 + 0.72 * sheen * sheen + 0.12 * bump(r, 366.0, 8.0) } else { 0.06 + 0.8 * (1.0 - lit) * bump(r, 338.0, 9.0) }
+    std.f32.clamp(t, 0.0, 1.0)
+}
+
+/// White dots on a screen turned by 45 degrees; each dot's area follows the tone.
+priv fn bezel(mut s: visual.Scene) {
+    s.fill(visual.Path.circle(CX, CY, RIM), visual.Paint.of(INK))
+    let pitch: f32 = 4.6
+    let dots = visual.Path.new()
+    for j in 0..250u32 {
+        for i in 0..250u32 {
+            let u = (i.to_f32() - 125.0) * pitch
+            let v = (j.to_f32() - 125.0) * pitch
+            let x = (u - v) * 0.70710678
+            let y = (u + v) * 0.70710678
+            let r = (x * x + y * y).sqrt()
+            if r > RIM - 3.0 || r < DIAL + 4.0 { continue }
+            let size = pitch * (metal(std.f32.atan2(x, -y) * 57.29578, r) / 3.1415927).sqrt() * 1.12
+            if size > 0.45 { dots.append(visual.Path.circle(CX + x, CY + y, size)) }
+        }
+    }
+    s.fill(dots, visual.Paint.of(0xF2F2F0))
+    for (r, width) in [(380.0f32, 2.5f32), (348.0, 2.5)] { s.stroke(visual.Path.circle(CX, CY, r), visual.Paint.of(INK), visual.Stroke { width }) }
+    s.stroke(visual.Path.circle(CX, CY, RIM - 1.0), visual.Paint.of(0xF2F2F0), visual.Stroke { width: 2.0 })
+}
+
+/// Pale dial whose grain thickens towards the lower right edge.
+priv fn dial(mut s: visual.Scene) {
+    s.fill(visual.Path.circle(CX, CY, DIAL + 4.0), visual.Paint.of(INK))
+    s.fill(visual.Path.circle(CX, CY, DIAL), visual.Paint.of(0xEBEBE8))
+    let fine = visual.Path.new()
+    for j in 0..164u32 {
+        for i in 0..164u32 {
+            let (fi, fj) = (i.to_f32(), j.to_f32())
+            let x = (fi - 82.0 + chance(fi, fj, 11)) * 4.0
+            let y = (fj - 82.0 + chance(fi, fj, 12)) * 4.0
+            let r = (x * x + y * y).sqrt()
+            if r > DIAL - 2.0 { continue }
+            let k = r / DIAL
+            let tone = 0.22 + 0.5 * k * k * k * k * k * k + 0.16 * (x + y) / DIAL
+            if chance(fi, fj, 13) < tone { fine.append(visual.Path.circle(CX + x, CY + y, 0.55 + 0.45 * chance(fi, fj, 14))) }
+        }
+    }
+    s.fill(fine, visual.Paint.of(0x4A4A4A))
+}
+
+/// A bar along the radius, moved sideways by `shift`.
+priv fn bar(turn: f32, from: f32, to: f32, width: f32, shift: f32) -> visual.Path {
+    visual.Path.rect(visual.Rect.new(CX + shift - width / 2.0, CY - to, width, to - from)).transformed(visual.Transform.turn_about(visual.Point.at(CX, CY), turn))
+}
+
+priv fn scale(mut s: visual.Scene) fails { visual.Error } {
+    let ink = visual.Paint.of(INK)
+    for i in 0..60u32 {
+        let turn = i.to_f32() * 6.0
+        if i == 0 {
+            for side in [-8.5f32, 8.5] { s.fill(bar(turn, 264.0, 312.0, 10.0, side), ink) }
+        } else if i % 5 == 0 { s.fill(bar(turn, 264.0, 312.0, 11.0, 0.0), ink) } else { s.fill(bar(turn, 294.0, 312.0, 2.4, 0.0), ink) }
+    }
+    let style = visual.TextStyle { size: 72.0, weight: 700, letter_spacing: -0.03 }
+    for (label, turn) in [("12", 0.0f32), ("3", 90.0), ("6", 180.0), ("9", 270.0)] {
+        let p = at(turn, 214.0)
+        s.centered(label, visual.Rect.new(p.x - 80.0, p.y - 50.0, 160.0, 100.0), style.aligned(.Center), ink)?
+    }
+}
+
+/// A black baton with a white slot.
+priv fn hand(mut s: visual.Scene, turn: f32, length: f32, width: f32) {
+    let spin = visual.Transform.turn_about(visual.Point.at(CX, CY), turn)
+    let slot = width * 0.36
+    s.fill(visual.Path.rounded_rect(visual.Rect.new(CX - width / 2.0, CY - length, width, length + width / 2.0), width / 2.0).transformed(spin), visual.Paint.of(INK))
+    s.fill(visual.Path.rounded_rect(visual.Rect.new(CX - slot / 2.0, CY - length + width * 0.55, slot, length - width * 0.55 - 44.0), slot / 2.0).transformed(spin), visual.Paint.of(0xFFFFFF))
+}
+
+/// Cylinder seen from the side: tone follows its curve, grooves run along its axis.
+priv fn crown(mut s: visual.Scene) {
+    let white = visual.Paint.of(0xF2F2F0)
+    let stem = visual.Rect.new(CX + RIM - 4.0, CY - 26.0, 22.0, 52.0)
+    let body = visual.Rect.new(CX + RIM + 16.0, CY - 56.0, 50.0, 112.0)
+    s.fill(visual.Path.rect(stem), visual.Paint.of(INK))
+    s.fill(visual.Path.rounded_rect(body, 9.0), visual.Paint.of(INK))
+    let dots = visual.Path.new()
+    for (area, inset) in [(stem, 3.0f32), (body, 5.0)] {
+        let step: f32 = 2.5
+        let columns = ((area.w - inset * 2.0) / step).to_u32()
+        let rows = ((area.h - inset * 2.0) / step).to_u32()
+        for j in 0..rows + 1 {
+            for i in 0..columns + 1 {
+                let x = area.x + inset + i.to_f32() * step
+                let y = area.y + inset + j.to_f32() * step
+                let v = (y - CY) / (area.h / 2.0)
+                let tone = 0.14 + 0.86 * bump(v, -0.38, 0.36) + 0.3 * bump(v, 0.72, 0.16)
+                dots.append(visual.Path.circle(x, y, step * std.f32.min(tone, 1.0).sqrt() * 0.62))
+            }
+        }
+    }
+    s.fill(dots, white)
+    // Equal turns around the cylinder look closer together near its edges.
+    for i in 0..11u32 {
+        let y = CY + 54.0 * ((i.to_f32() - 5.0) * 15.0 * 0.017453293).sin()
+        s.fill(visual.Path.rect(visual.Rect.new(body.x + 5.0, y - 2.0, body.w - 10.0, 4.0)), visual.Paint.of(INK))
+    }
+    s.stroke(visual.Path.rounded_rect(body.inset(1.0), 8.0), white, visual.Stroke { width: 2.0 })
+}
+
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1920, 1080, move fonts)?
+    let red = visual.Paint.of(RED)
+    let ink = visual.Paint.of(INK)
+    s.background(visual.Paint.of(0x000000))
+    crown(mut s)
+    bezel(mut s)
+    dial(mut s)
+    scale(mut s)?
+
+    // 10:17, with the hour hand a little past ten.
+    hand(mut s, 308.5, 174.0, 28.0)
+    hand(mut s, 102.0, 254.0, 23.0)
+
+    let tail = at(60.0, 78.0)
+    let line = visual.Stroke { width: 4.0 }
+    let tip = at(240.0, 254.0)
+    let neck = at(60.0, 66.0)
+    s.stroke(visual.Path.line(tip.x, tip.y, neck.x, neck.y), red, line)
+    s.stroke(visual.Path.circle(tail.x, tail.y, 12.0), red, line)
+    s.fill(visual.Path.circle(CX, CY, 23.0), ink)
+    s.fill(visual.Path.circle(CX, CY, 14.0), visual.Paint.of(0xFFFFFF))
+    s.fill(visual.Path.circle(CX, CY, 9.0), red)
+
+    let node = CX - RIM
+    s.fill(visual.Path.circle(node, CY, 22.0), ink)
+    s.stroke(visual.Path.line(0.0, CY, node, CY), red, visual.Stroke { width: 3.0 })
+    for (r, color) in [(18.0f32, 0xFFFFFFu32), (13.5, INK), (7.5, RED)] { s.fill(visual.Path.circle(node, CY, r), visual.Paint.of(color)) }
+
+    s.centered("system clock", visual.Rect.new(CX - 400.0, 950.0, 800.0, 70.0), visual.TextStyle { family: "JetBrains Mono", size: 44.0, align: .Center }, visual.Paint.of(0x22E6F2))?
+    s
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish_with(draw(visual.Fonts.load("assets/fonts")?)?, "out/system_clock.png", visual.RenderOptions { quality: .Best, scale: 2.0 })?
+}

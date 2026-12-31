@@ -1,0 +1,140 @@
+namespace visual
+
+/// Pair kerning from a font's GPOS table: absolute offsets of its pair-adjustment subtables,
+/// grouped by lookup. `text.font` reads only the older `kern` table, which most current fonts
+/// no longer carry. Offsets come from the file, so every read is bounds-checked.
+priv struct Kerning { lookups: Vec<Vec<u64>> }
+
+priv fn read_kerning(gpos: [u8]) -> Kerning {
+    let lookups: Vec<Vec<u64>> = []
+    let features = be16(gpos, 6)
+    let list = be16(gpos, 8)
+    if features == 0 || list == 0 { return Kerning { lookups } }
+    let wanted: Vec<u64> = []
+    for i in 0..be16(gpos, features) {
+        let record = features + 2 + i * 6
+        // "kern" as two big-endian halves.
+        if be16(gpos, record) != 0x6B65 || be16(gpos, record + 2) != 0x726E { continue }
+        let feature = features + be16(gpos, record + 4)
+        for k in 0..be16(gpos, feature + 2) {
+            let index = be16(gpos, feature + 4 + k * 2)
+            if !wanted.contains(index) { wanted.push(index) }
+        }
+    }
+    wanted.sort()
+    for index in wanted {
+        let lookup = list + be16(gpos, list + 2 + index * 2)
+        let kind = be16(gpos, lookup)
+        let subtables: Vec<u64> = []
+        for k in 0..be16(gpos, lookup + 4) {
+            let at = lookup + be16(gpos, lookup + 6 + k * 2)
+            if kind == 2 { subtables.push(at) }
+            // Type 9 wraps another type behind a 32-bit offset.
+            if kind == 9 && be16(gpos, at + 2) == 2 {
+                subtables.push(at + be16(gpos, at + 4) * 65536 + be16(gpos, at + 6))
+            }
+        }
+        lookups.push(move subtables)
+    }
+    Kerning { lookups }
+}
+
+/// Horizontal adjustment between two glyphs in font units.
+priv fn kern_pair(k: Kerning, gpos: [u8], left: u64, right: u64) -> i32 {
+    let total: i32 = 0
+    for subtables in k.lookups {
+        for at in subtables {
+            // The first subtable that knows the pair decides for its lookup.
+            if pair_value(gpos, at, left, right) is .Some(v) {
+                total += v
+                break
+            }
+        }
+    }
+    total
+}
+
+priv fn pair_value(d: [u8], at: u64, left: u64, right: u64) -> Option<i32> {
+    let .Some(slot) = coverage_index(d, at + be16(d, at + 2), left) else { return .None }
+    let first = be16(d, at + 4)
+    let size = value_size(first) + value_size(be16(d, at + 6))
+    let advance = value_size(first & 3)
+    let has_advance = first & 4 != 0
+    if be16(d, at) == 1 {
+        let set = at + be16(d, at + 10 + slot * 2)
+        let lo: u64 = 0
+        let hi = be16(d, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let record = set + 2 + mid * (2 + size)
+            let glyph = be16(d, record)
+            if glyph == right { return .Some(if has_advance { signed16(d, record + 2 + advance) } else { 0 }) }
+            if glyph < right { lo = mid + 1 } else { hi = mid }
+        }
+        return .None
+    }
+    if be16(d, at) != 2 { return .None }
+    let row = class_of(d, at + be16(d, at + 8), left)
+    let column = class_of(d, at + be16(d, at + 10), right)
+    let columns = be16(d, at + 14)
+    if row >= be16(d, at + 12) || column >= columns { return .None }
+    let record = at + 16 + (row * columns + column) * size
+    .Some(if has_advance { signed16(d, record + advance) } else { 0 })
+}
+
+/// Bytes in a value record: two for each format bit.
+priv fn value_size(format: u64) -> u64 {
+    let size: u64 = 0
+    for bit in 0..8u64 { size += ((format >> bit) & 1) * 2 }
+    size
+}
+
+/// Finds the range holding `glyph` among 6-byte records sorted by glyph.
+priv fn find_range(d: [u8], from: u64, count: u64, glyph: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = from + mid * 6
+        if glyph < be16(d, at) { hi = mid } else if glyph > be16(d, at + 2) { lo = mid + 1 } else { return .Some(at) }
+    }
+    .None
+}
+
+priv fn coverage_index(d: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let count = be16(d, at + 2)
+    if be16(d, at) == 2 {
+        let .Some(r) = find_range(d, at + 4, count, glyph) else { return .None }
+        return .Some(be16(d, r + 4) + glyph - be16(d, r))
+    }
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let g = be16(d, at + 4 + mid * 2)
+        if g == glyph { return .Some(mid) }
+        if g < glyph { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Glyphs a class table does not list belong to class 0.
+priv fn class_of(d: [u8], at: u64, glyph: u64) -> u64 {
+    if be16(d, at) == 1 {
+        let first = be16(d, at + 2)
+        if glyph < first || glyph >= first + be16(d, at + 4) { return 0 }
+        return be16(d, at + 6 + (glyph - first) * 2)
+    }
+    if find_range(d, at + 4, be16(d, at + 2), glyph) is .Some(r) { be16(d, r + 4) } else { 0 }
+}
+
+/// Big-endian 16 bits; past the end reads as 0, which every table above treats as "nothing here".
+priv fn be16(d: [u8], at: u64) -> u64 {
+    if at + 2 > d.len() { return 0 }
+    d[at].to_u64() * 256 + d[at + 1].to_u64()
+}
+
+priv fn signed16(d: [u8], at: u64) -> i32 {
+    let v = be16(d, at).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}

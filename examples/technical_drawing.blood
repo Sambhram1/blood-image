@@ -1,0 +1,100 @@
+namespace examples.technical_drawing
+
+/// Blueprint of a planetary gear stage. The gear teeth are computed, not traced.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1600, 1200, move fonts)?
+    let chalk = visual.Color.of(0xDDEBFA)
+    let sheet = visual.Color.of(0x0F3B66)
+    s.background(visual.Paint.radial(visual.Point.at(700.0, 560.0), 1200.0, visual.stops([visual.Color.of(0x15507F), sheet, visual.Color.of(0x0A2B4D)])))
+    let frame = s.frame().inset(40.0)
+    s.grid_lines(frame, 20.0, chalk.faded(0.055), 1.0)
+    s.grid_lines(frame, 100.0, chalk.faded(0.12), 1.0)
+    s.outline(frame, 0.0, .Solid(chalk), 2.5)
+
+    let c = visual.Point.at(620.0, 600.0)
+    let line = visual.Stroke { width: 2.6, join: .Round }
+    let ink = visual.Paint.Solid(chalk)
+    // A ring tooth points at each planet, whose own tooth is turned half a pitch away.
+    // Ring 72 teeth, planets 24, sun 24, module 11.4: 24 + 2 * 24 = 72, so they mesh.
+    let m: f32 = 11.4
+    s.fill_with(ring_gear(c, m), .Solid(chalk.faded(0.1)), .EvenOdd, .Normal)
+    s.stroke(ring_gear(c, m), ink, line)
+    let orbit = m * 24.0
+    s.stroke(visual.Path.circle(c.x, c.y, orbit), .Solid(chalk.faded(0.6)), visual.Stroke { width: 1.4, dash: [22.0, 6.0, 4.0, 6.0] })
+    for i in 0..3u32 {
+        let (sy, sx) = ((i.to_f32() * 120.0 - 90.0) * 0.017453293).sin_cos()
+        // A planet's tooth must face a gap of the sun: half a tooth pitch of turn.
+        gear(mut s, visual.Point.at(c.x + orbit * sx, c.y + orbit * sy), m, 24, 7.5, chalk, visual.Color.of(0xFFC857).faded(0.2))
+    }
+    gear(mut s, c, m, 24, 0.0, chalk, visual.Color.of(0xF2726F).faded(0.28))
+
+    let note = visual.TextStyle { family: "JetBrains Mono", size: 19.0, line_height: 1.5 }
+    callout(mut s, visual.Point.at(c.x + 84.0, c.y), visual.Point.at(1130.0, 470.0), "SUN, 24 T\ninput, 1450 rpm", note, chalk)?
+    callout(mut s, visual.Point.at(c.x + 320.0, c.y + 137.0), visual.Point.at(1130.0, 640.0), "PLANET, 24 T, x3\ncarried on the output arm", note, chalk)?
+    callout(mut s, visual.Point.at(c.x + 300.0, c.y - 330.0), visual.Point.at(1130.0, 300.0), "RING, 72 T\nfixed to the housing", note, chalk)?
+
+    let y = c.y + 494.0
+    let reach = m * 36.0
+    s.rule(visual.Point.at(c.x - reach, y), visual.Point.at(c.x + reach, y), chalk, 1.6)
+    for side in [-1.0f32, 1.0] {
+        let x = c.x + reach * side
+        s.rule(visual.Point.at(x, y - 40.0), visual.Point.at(x, y + 12.0), chalk, 1.6)
+        s.fill(visual.Path.polygon([visual.Point.at(x, y), visual.Point.at(x - 16.0 * side, y - 5.0), visual.Point.at(x - 16.0 * side, y + 5.0)]), ink)
+    }
+    let gap = visual.Rect.new(c.x - 90.0, y - 16.0, 180.0, 32.0)
+    s.fill(visual.Path.rect(gap), .Solid(visual.Color.of(0x0D3459)))
+    s.centered("Ø 820.8", gap, note.aligned(.Center), ink)?
+
+    let plate = visual.Rect.new(frame.right() - 440.0, frame.bottom() - 230.0, 440.0, 230.0)
+    s.fill(visual.Path.rect(plate), .Solid(sheet))
+    s.outline(plate, 0.0, ink, 2.5)
+    let _ = s.text("Planetary stage", plate.x + 26.0, plate.y + 58.0, visual.TextStyle { size: 34.0, weight: 600, letter_spacing: -0.01 }, ink)?
+    s.rule(visual.Point.at(plate.x, plate.y + 84.0), visual.Point.at(plate.right(), plate.y + 84.0), chalk, 1.5)
+    let _ = s.text("ratio     1 + 72/24 = 4 : 1\nmodule    11.4 px\nscale     1 : 2, front view", plate.x + 26.0, plate.y + 122.0, note, ink)?
+    s
+}
+
+priv fn gear(mut s: visual.Scene, c: visual.Point, module: f32, teeth: u32, turn: f32, line: visual.Color, fill: visual.Color) {
+    let outline = teeth_path(c, module * teeth.to_f32() / 2.0, module, teeth, turn, 1.0)
+    outline.append(visual.Path.circle(c.x, c.y, module * 2.6))
+    for i in 0..6u32 {
+        let (y, x) = ((i.to_f32() * 60.0 + 30.0) * 0.017453293).sin_cos()
+        outline.append(visual.Path.circle(c.x + x * module * 7.0, c.y + y * module * 7.0, module * 1.8))
+    }
+    s.fill_with(outline, .Solid(fill), .EvenOdd, .Normal)
+    s.stroke(outline, .Solid(line), visual.Stroke { width: 2.6, join: .Round })
+    s.rule(visual.Point.at(c.x - 16.0, c.y), visual.Point.at(c.x + 16.0, c.y), line, 1.4)
+    s.rule(visual.Point.at(c.x, c.y - 16.0), visual.Point.at(c.x, c.y + 16.0), line, 1.4)
+}
+
+priv fn ring_gear(c: visual.Point, module: f32) -> visual.Path {
+    let p = visual.Path.circle(c.x, c.y, module * 40.0)
+    p.append(teeth_path(c, module * 36.0, module, 72, 0.0, -1.0))
+    p
+}
+
+/// Trapezoid teeth around the pitch circle; `side` -1 points them inwards.
+priv fn teeth_path(c: visual.Point, pitch: f32, module: f32, teeth: u32, turn: f32, side: f32) -> visual.Path {
+    let points: Vec<visual.Point> = []
+    let step = 360.0 / teeth.to_f32()
+    let angles = [-0.31f32, -0.15, 0.15, 0.31]
+    let heights = [-1.1f32, 0.9, 0.9, -1.1]
+    for i in 0..teeth {
+        for k in 0..4u64 {
+            let (y, x) = ((turn + (i.to_f32() + angles[k]) * step) * 0.017453293).sin_cos()
+            let r = pitch + heights[k] * module * side
+            points.push(visual.Point.at(c.x + r * x, c.y + r * y))
+        }
+    }
+    visual.Path.polygon(points)
+}
+
+priv fn callout(mut s: visual.Scene, from: visual.Point, to: visual.Point, text: str, style: visual.TextStyle, color: visual.Color) fails { visual.Error } {
+    s.stroke(visual.Path.polyline([from, visual.Point.at(to.x - 60.0, to.y), to]), .Solid(color), visual.Stroke { width: 1.6 })
+    s.fill(visual.Path.circle(from.x, from.y, 5.5), .Solid(color))
+    let _ = s.text(text, to.x + 14.0, to.y + 7.0, style, .Solid(color))?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/technical_drawing.png")?
+}

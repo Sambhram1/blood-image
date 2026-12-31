@@ -1,0 +1,72 @@
+namespace examples.data_viz
+
+/// A year of daily temperatures as a spiral-free radial chart: angle is the day, length the
+/// range from the night's low to the day's high, colour the daily mean. The data is synthetic.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1200, 1500, move fonts)?
+    let ink = visual.Color.of(0xEDE6D8)
+    let muted = visual.Color.of(0x9A978F)
+    s.background(.Solid(visual.Color.of(0x15171C)))
+    let c = visual.Point.at(600.0, 830.0)
+    let _ = s.text("One year of weather", 80.0, 150.0, visual.TextStyle { size: 76.0, weight: 600, letter_spacing: -0.03 }, .Solid(ink))?
+    let _ = s.text("Each line is a day, from the night's low to the afternoon's high", 82.0, 204.0, visual.TextStyle { size: 26.0 }, .Solid(muted))?
+
+    for degrees in [-10.0f32, 0.0, 10.0, 20.0, 30.0] {
+        let zero = degrees == 0.0
+        s.stroke(visual.Path.circle(c.x, c.y, radius(degrees)), .Solid(ink.faded(if zero { 0.42 } else { 0.13 })), visual.Stroke { width: 1.5 })
+    }
+    let noise = visual.Texture { kind: .Fbm, scale: 9.0, seed: 31, contrast: 1.5 }
+    let warm: f32 = -99.0
+    let warm_day: u32 = 0
+    for day in 0..365u32 {
+        let d = day.to_f32()
+        let season = -((d + 10.0) / 365.0 * 6.2831855).cos()
+        let mean = 10.5 + season * 10.5 + (noise.value(d, 3.0, 1.0) - 0.5) * 15.0
+        let half = 3.2 + noise.value(d * 1.7, 90.0, 1.0) * 5.0
+        if mean + half > warm { warm = mean + half; warm_day = day }
+        let from = spoke(c, d, radius(mean - half))
+        let to = spoke(c, d, radius(mean + half))
+        s.stroke(visual.Path.line(from.x, from.y, to.x, to.y), .Solid(heat((mean + 6.0) / 34.0)), visual.Stroke { width: 4.2, cap: .Round })
+    }
+    let months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    let small = visual.TextStyle { size: 19.0, weight: 500, letter_spacing: 0.16, align: .Center }
+    for i in 0..12u64 {
+        let arc = visual.Path.new()
+        arc.arc(c, 508.0, i.to_f32() * 30.0 - 90.0, 30.0)
+        s.text_on_path(months[i], arc, 0.0, small, .Solid(muted))?
+    }
+    for degrees in [0.0f32, 10.0, 20.0, 30.0] {
+        let y = c.y - radius(degrees)
+        s.fill(visual.Path.rounded_rect(visual.Rect.new(c.x - 27.0, y - 13.0, 54.0, 26.0), 13.0), .Solid(visual.Color.of(0x15171C)))
+        s.centered("${degrees.to_i32()}°", visual.Rect.new(c.x - 27.0, y - 13.0, 54.0, 26.0), visual.TextStyle { size: 18.0, weight: 600 }, .Solid(ink))?
+    }
+    let peak = spoke(c, warm_day.to_f32(), radius(warm))
+    s.stroke(visual.Path.circle(peak.x, peak.y, 9.0), .Solid(ink), visual.Stroke { width: 2.5 })
+    s.centered("${warm.round().to_i32()}°", visual.Rect.new(c.x - 120.0, c.y - 62.0, 240.0, 80.0), visual.TextStyle { size: 66.0, weight: 700, letter_spacing: -0.03 }, .Solid(ink))?
+    s.centered("warmest day, circled", visual.Rect.new(c.x - 120.0, c.y + 20.0, 240.0, 30.0), visual.TextStyle { size: 18.0 }, .Solid(muted))?
+
+    let key = visual.Rect.new(80.0, 1412.0, 300.0, 12.0)
+    s.fill(visual.Path.rounded_rect(key, 6.0), visual.Paint.across(key, 90.0, visual.stops([heat(i.to_f32() / 8.0) for i in 0..9u32])))
+    let _ = s.text("-6° daily mean", 80.0, 1448.0, visual.TextStyle { size: 18.0 }, .Solid(muted))?
+    let _ = s.text("28°", 380.0, 1448.0, visual.TextStyle { size: 18.0, align: .Right }, .Solid(muted))?
+    let _ = s.text("Synthetic data", 1120.0, 1448.0, visual.TextStyle { size: 18.0, align: .Right }, .Solid(muted))?
+    s
+}
+
+priv fn radius(degrees: f32) -> f32 { 230.0 + degrees * 7.2 }
+
+priv fn spoke(c: visual.Point, day: f32, r: f32) -> visual.Point {
+    let (y, x) = ((day / 365.0 * 360.0 - 90.0) * 0.017453293).sin_cos()
+    visual.Point.at(c.x + r * x, c.y + r * y)
+}
+
+priv fn heat(t: f32) -> visual.Color {
+    let scale = [visual.Color.of(0x4A5FD0), visual.Color.of(0x4FB0C6), visual.Color.of(0xE9D8A6), visual.Color.of(0xEE9B3B), visual.Color.of(0xD1392B)]
+    let at = std.f32.clamp(t, 0.0, 0.9999) * 4.0
+    let i = at.to_u64()
+    scale[i].mix(scale[i + 1], at - at.floor())
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/data_viz.png")?
+}

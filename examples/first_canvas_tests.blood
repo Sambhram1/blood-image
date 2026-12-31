@@ -1,0 +1,14 @@
+namespace examples.first_canvas
+
+test "saves a decodable, repeatable poster" {
+    provide { std.sys.MemFs } {
+        let a = draw()?
+        let b = draw()?
+        a.save("a.png")?
+        b.save("b.png")?
+        let first = std.sys.Fs.read("a.png")?
+        assert first.eq(std.sys.Fs.read("b.png")?)
+        let back = image.decode(first, image.Caps {})?
+        assert back.w == 1080 && back.h == 1350
+    }
+}

@@ -1,0 +1,103 @@
+namespace photon
+
+/// The camera with everything that is the same for all rays worked out.
+@derive(Copy)
+struct Lens { at: V3, right: V3, up: V3, ahead: V3, half_w: f32, half_h: f32, radius: f32, focus: f32 }
+
+fn Camera.lens(c: Camera, width: u32, height: u32) -> Lens {
+    let ahead = c.look_at.sub(c.at).unit()
+    let side = ahead.cross(v3(0.0, 1.0, 0.0))
+    let right = if side.length() < 1e-4 { v3(1.0, 0.0, 0.0) } else { side.unit() }
+    let half_w = 18.0 / c.focal_mm
+    Lens {
+        at: c.at, right, up: right.cross(ahead), ahead, half_w
+        half_h: half_w * height.to_f32() / width.to_f32()
+        radius: if c.f_stop > 0.0 { c.focal_mm / c.f_stop / 2.0 / c.unit_mm } else { 0.0 }
+        focus: if c.focus > 0.0 { c.focus } else { c.look_at.sub(c.at).length() }
+    }
+}
+
+/// The ray through image position `sx, sy` (0..1 from the top left) and lens position `lx, ly`.
+fn Lens.ray(l: Lens, sx: f32, sy: f32, lx: f32, ly: f32) -> (V3, V3) {
+    let d = l.ahead.add(l.right.scaled((sx * 2.0 - 1.0) * l.half_w)).add(l.up.scaled((1.0 - sy * 2.0) * l.half_h))
+    if l.radius == 0.0 { return (l.at, d.unit()) }
+    let (px, py) = disk(lx, ly)
+    let from = l.at.add(l.right.scaled(px * l.radius)).add(l.up.scaled(py * l.radius))
+    (from, l.at.add(d.scaled(l.focus)).sub(from).unit())
+}
+
+/// Even over the unit disk; keeps neighbouring inputs together.
+priv fn disk(a: f32, b: f32) -> (f32, f32) {
+    let x = a * 2.0 - 1.0
+    let y = b * 2.0 - 1.0
+    if x == 0.0 && y == 0.0 { return (0.0, 0.0) }
+    let r = if x.abs() > y.abs() { x } else { y }
+    let turn = if x.abs() > y.abs() { std.f32.PI / 4.0 * (y / x) } else { std.f32.HALF_PI - std.f32.PI / 4.0 * (x / y) }
+    let (s, c) = turn.sin_cos()
+    (r * c, r * s)
+}
+
+/// What a depth buffer sees: the quick look before a real render, and the check that the ray
+/// tracer and the camera agree.
+pub struct Preview { pub width: u32, pub height: u32, pub depth: Vec<f32>, priv shade: Vec<f32> }
+
+/// Rasterizes every object with one light at the camera. Triangles that cross the camera plane are left out.
+pub fn World.preview(w: World, width: u32, height: u32) -> Preview {
+    let n = width.to_u64() * height.to_u64()
+    let out = Preview { width, height, depth: Vec.filled(n, std.f32.INFINITY), shade: Vec.filled(n, 0.0) }
+    let l = w.camera.lens(width, height)
+    for i in 0..w.tris.len() {
+        let t = w.tris[i]
+        out.draw(l, t.a, t.a.add(t.e1), t.a.add(t.e2))
+    }
+    for s in w.balls {
+        let m = Mesh.ball(s.radius, 32)
+        for f in m.faces { out.draw(l, m.points[f.0.to_u64()].add(s.center), m.points[f.1.to_u64()].add(s.center), m.points[f.2.to_u64()].add(s.center)) }
+    }
+    out
+}
+
+priv fn Preview.draw(mut p: Preview, l: Lens, a: V3, b: V3, c: V3) {
+    let q = [l.project(a, p.width, p.height), l.project(b, p.width, p.height), l.project(c, p.width, p.height)]
+    if q[0].z <= 1e-3 || q[1].z <= 1e-3 || q[2].z <= 1e-3 { return }
+    let area = (q[1].x - q[0].x) * (q[2].y - q[0].y) - (q[1].y - q[0].y) * (q[2].x - q[0].x)
+    if area == 0.0 || !area.is_finite() { return }
+    let light = b.sub(a).cross(c.sub(a)).unit().dot(l.ahead).abs()
+    let low = q[0].lowest(q[1]).lowest(q[2])
+    let high = q[0].highest(q[1]).highest(q[2])
+    let x0 = std.f32.clamp(low.x.floor(), 0.0, p.width.to_f32()).to_u32()
+    let x1 = std.f32.clamp(high.x.ceil(), 0.0, p.width.to_f32()).to_u32()
+    let y0 = std.f32.clamp(low.y.floor(), 0.0, p.height.to_f32()).to_u32()
+    let y1 = std.f32.clamp(high.y.ceil(), 0.0, p.height.to_f32()).to_u32()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let u = ((px - q[0].x) * (q[2].y - q[0].y) - (py - q[0].y) * (q[2].x - q[0].x)) / area
+            let v = ((q[1].x - q[0].x) * (py - q[0].y) - (q[1].y - q[0].y) * (px - q[0].x)) / area
+            if u < 0.0 || v < 0.0 || u + v > 1.0 { continue }
+            // One over depth is what varies evenly across the screen.
+            let z = 1.0 / ((1.0 - u - v) / q[0].z + u / q[1].z + v / q[2].z)
+            let i = y.to_u64() * p.width.to_u64() + x.to_u64()
+            if z < p.depth[i] { p.depth[i] = z; p.shade[i] = light }
+        }
+    }
+}
+
+/// Pixel position, and the distance along the viewing direction as `z`.
+fn Lens.project(l: Lens, p: V3, width: u32, height: u32) -> V3 {
+    let d = p.sub(l.at)
+    let z = d.dot(l.ahead)
+    v3((d.dot(l.right) / (z * l.half_w) + 1.0) * 0.5 * width.to_f32(), (1.0 - d.dot(l.up) / (z * l.half_h)) * 0.5 * height.to_f32(), z)
+}
+
+pub fn Preview.covered(p: Preview) -> u64 {
+    let n: u64 = 0
+    for d in p.depth { if d < std.f32.INFINITY { n += 1 } }
+    n
+}
+
+pub fn Preview.to_canvas(p: Preview) -> visual.Canvas fails { visual.Error } {
+    let f = Film { width: p.width, height: p.height, px: [v3(s * 0.7, s * 0.7, s * 0.7) for s in p.shade], exposure: 0.0, guides: [] }
+    f.develop(.Plain)?
+}

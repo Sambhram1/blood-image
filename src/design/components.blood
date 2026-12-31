@@ -1,0 +1,104 @@
+namespace visual
+
+/// A panel in the theme's surface colour, border and depth.
+pub fn Scene.card(mut s: Scene, area: Rect, theme: Theme) {
+    let shape = Path.rounded_rect(area, theme.radius)
+    s.group(Layer { name: "card", effects: theme.depth.clone() }) { mut g => g.fill(shape, .Solid(theme.surface)) }
+    if theme.border > 0.0 { s.outline(area, theme.radius, .Solid(theme.line), theme.border) }
+}
+
+/// Frosted glass: blurs what is behind, tints it, and lights its upper edge.
+pub fn Scene.glass(mut s: Scene, area: Rect, radius: f32, sigma: f32, tint: Color) {
+    let shape = Path.rounded_rect(area, radius)
+    s.backdrop_blur(shape, sigma)
+    s.fill(shape, .Solid(tint))
+    let shine = Paint.across(area, 160.0, stops([Color.rgba(1.0, 1.0, 1.0, 0.26), Color.rgba(1.0, 1.0, 1.0, 0.04), Color.rgba(1.0, 1.0, 1.0, 0.0)]))
+    s.fill(shape, shine)
+    s.outline(area, radius, Paint.across(area, 135.0, stops([Color.rgba(1.0, 1.0, 1.0, 0.7), Color.rgba(1.0, 1.0, 1.0, 0.12), Color.rgba(1.0, 1.0, 1.0, 0.32)])), 1.5)
+}
+
+/// A border of `width` drawn just inside `area`.
+pub fn Scene.outline(mut s: Scene, area: Rect, radius: f32, paint: Paint, width: f32) {
+    let path = Path.rounded_rect(area.inset(width / 2.0), std.f32.max(radius - width / 2.0, 0.0))
+    s.stroke(path, paint, Stroke { width })
+}
+
+/// A straight rule. `from` and `to` may differ in both axes.
+pub fn Scene.rule(mut s: Scene, from: Point, to: Point, color: Color, width: f32) {
+    s.stroke(Path.line(from.x, from.y, to.x, to.y), .Solid(color), Stroke { width })
+}
+
+/// A pill sized to its text. Returns its box, so a row of badges can be chained.
+pub fn Scene.badge(mut s: Scene, content: str, x: f32, y: f32, style: TextStyle, fill: Color, ink: Color) -> Rect fails { Error } {
+    let area = Rect.new(x, y, s.fonts.layout(content, style, .None)?.width + style.size * 1.7, style.size * 2.1)
+    s.fill(Path.rounded_rect(area, area.h / 2.0), .Solid(fill))
+    s.centered(content, area, style, .Solid(ink))?
+    area
+}
+
+/// A filled button with a readable label, a soft light from above and the theme's radius.
+pub fn Scene.button(mut s: Scene, content: str, area: Rect, theme: Theme, size: f32) fails { Error } {
+    let shape = Path.rounded_rect(area, std.f32.min(theme.radius, area.h / 2.0))
+    s.fill(shape, .Solid(theme.accent))
+    s.fill(shape, Paint.across(area, 180.0, stops([Color.rgba(1.0, 1.0, 1.0, 0.16), Color.rgba(1.0, 1.0, 1.0, 0.0)])))
+    s.centered(content, area, theme.label_at(size), .Solid(theme.accent.readable_ink()))?
+}
+
+/// One line of text centred in `area` by its capital height, which looks centred to the eye.
+pub fn Scene.centered(mut s: Scene, content: str, area: Rect, style: TextStyle, paint: Paint) fails { Error } {
+    let caps = s.fonts.cap_height(style)?
+    let c = area.center()
+    let _ = s.text(content, c.x, c.y + caps / 2.0, style.aligned(.Center), paint)?
+}
+
+/// The height of a flat capital such as H at `style.size`.
+pub fn Fonts.cap_height(f: Fonts, style: TextStyle) -> f32 fails { Error } {
+    let .Some(b) = f.layout("H", style, .None)?.outline.bounds() else { return 0.0 }
+    b.h
+}
+
+/// Soft blobs of colour that melt into each other over the whole scene.
+pub fn Scene.glow_field(mut s: Scene, colors: [Color], seed: u32, opacity: f32) {
+    let frame = s.frame()
+    let reach = std.f32.max(frame.w, frame.h)
+    s.group(Layer { name: "glow field", opacity, bleeds: true }) { mut g =>
+        for i in 0..colors.len() {
+            let k = i.to_u32()
+            let c = Point.at(frame.w * (0.1 + 0.8 * hash01(k, 1, seed)), frame.h * (0.1 + 0.8 * hash01(k, 2, seed)))
+            let r = reach * (0.35 + 0.3 * hash01(k, 3, seed))
+            let paint = Paint.radial(c, r, stops([colors[i], colors[i].faded(0.55), colors[i].faded(0.16), colors[i].faded(0.0)]))
+            g.fill(Path.circle(c.x, c.y, r), paint)
+        }
+    }
+}
+
+/// A grid of hairlines over `area`.
+pub fn Scene.grid_lines(mut s: Scene, area: Rect, step: f32, color: Color, width: f32) {
+    let lines = Path.new()
+    for i in 0..(area.w / step).floor().to_u32() + 1 {
+        let x = area.x + i.to_f32() * step
+        lines.append(Path.rect(Rect.new(x - width / 2.0, area.y, width, area.h)))
+    }
+    for i in 0..(area.h / step).floor().to_u32() + 1 {
+        let y = area.y + i.to_f32() * step
+        lines.append(Path.rect(Rect.new(area.x, y - width / 2.0, area.w, width)))
+    }
+    s.fill(lines, .Solid(color))
+}
+
+/// A field of dots over `area`.
+pub fn Scene.dot_grid(mut s: Scene, area: Rect, step: f32, radius: f32, color: Color) {
+    let dots = Path.new()
+    for j in 0..(area.h / step).floor().to_u32() + 1 {
+        for i in 0..(area.w / step).floor().to_u32() + 1 {
+            dots.append(Path.circle(area.x + i.to_f32() * step, area.y + j.to_f32() * step, radius))
+        }
+    }
+    s.fill(dots, .Solid(color))
+}
+
+/// Monochrome texture over everything drawn so far: 0.03 to 0.1 takes the digital edge off.
+pub fn Scene.film_grain(mut s: Scene, amount: f32, seed: u32) {
+    let grain = Paint.textured(Texture { kind: .Grain, seed }, stops([Color.gray(0.0), Color.gray(1.0)]))
+    s.group(Layer { name: "grain", opacity: amount, blend: .Overlay }) { mut g => g.background(grain) }
+}

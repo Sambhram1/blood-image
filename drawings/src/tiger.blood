@@ -1,0 +1,409 @@
+namespace drawings.tiger
+
+/// A tiger's portrait in the jungle. Every hair takes its colour, direction, length
+/// and light from where it grows, so the coat's pattern and the face's form come out of the fur.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1200, 1500, move fonts)?
+    s.background(visual.Paint.radial(visual.Point.at(600.0, 640.0), 1050.0, visual.stops([visual.Color.of(0x2F6B4F), visual.Color.of(0x12382F), visual.Color.of(0x061614)])).mixed_in(.Oklab))
+    s.group(visual.Layer { name: "sun", effects: [.OuterGlow { sigma: 70.0, color: visual.Color.of(0xF3B453).faded(0.6) }] }) { mut g =>
+        g.fill(visual.Path.circle(600.0, 610.0, 470.0), visual.Paint.across(visual.Rect.new(130.0, 140.0, 940.0, 940.0), 180.0, visual.stops([visual.Color.of(0xF9D67E), visual.Color.of(0xE48A3C)])))
+    }
+    s.group(visual.Layer { name: "far leaves", bleeds: true, effects: [.Blur { sigma: 5.0 }] }) { mut g =>
+        for i in 0..16u32 {
+            let side = if i % 2 == 0 { 0.0f32 } else { 1200.0 }
+            let y = 60.0 + i.to_f32() * 92.0
+            let lean = if i % 2 == 0 { -50.0 + rnd(i, 1.0) * 80.0 } else { 150.0 + rnd(i, 1.0) * 80.0 }
+            leaf(mut g, side, y, 330.0 + rnd(i, 2.0) * 150.0, lean, visual.Color.of(0x1D5A43), visual.Color.of(0x0D3329))
+        }
+    }
+
+    s.group(visual.Layer { name: "tiger", bleeds: true, transform: visual.Transform.scale_by(1.18, 1.18).translate(600.0, 690.0) }) { mut g =>
+        let coat = Coat { face: face_stripes(), flank: flank_stripes() }
+        body(mut g, coat)
+        g.group(visual.Layer { name: "head", bleeds: true, transform: visual.Transform.turn_about(visual.Point.at(0.0, 300.0), 2.2), effects: [.DropShadow { dx: 16.0, dy: 34.0, sigma: 24.0, color: visual.Color.rgba(0.06, 0.02, 0.0, 0.7) }] }) { mut h =>
+            ear(mut h, -1.0)
+            ear(mut h, 1.0)
+            face(mut h, coat)
+            eye(mut h, -1.0)?
+            eye(mut h, 1.0)?
+            nose_and_mouth(mut h)?
+            whiskers(mut h)
+        }
+    }
+
+    s.group(visual.Layer { name: "near leaves", bleeds: true, effects: [.DropShadow { dx: 0.0, dy: 10.0, sigma: 18.0, color: visual.Color.rgba(0.0, 0.05, 0.04, 0.6) }] }) { mut g =>
+        let places = [(-30.0f32, 1330.0f32, 470.0f32, -38.0f32), (-20.0, 1480.0, 560.0, -18.0), (170.0, 1560.0, 420.0, -62.0), (1230.0, 1310.0, 460.0, 219.0), (1220.0, 1490.0, 560.0, 197.0), (1020.0, 1560.0, 420.0, 243.0), (-40.0, 1120.0, 330.0, -20.0), (1240.0, 1100.0, 330.0, 200.0)]
+        for p in places { leaf(mut g, p.0, p.1, p.2, p.3, visual.Color.of(0x3F9A63), visual.Color.of(0x124A38)) }
+    }
+    s.group(visual.Layer { name: "finish", effects: [.Vignette { amount: 0.35, inner: 0.55 }], blend: .Multiply }) { mut g => g.background(visual.Paint.of(0xFFFFFF)) }
+    s.film_grain(0.05, 8)
+    s
+}
+
+/// An evenly spread number in 0..1 for item `i`; each `lane` is an independent series. The Grain
+/// texture will not do: its values gather around the middle.
+priv fn rnd(i: u32, lane: f32) -> f32 {
+    let mask: u64 = 0xFFFFFFFF
+    let h = (i.to_u64() * 0x9E3779B1 + (lane * 8.0 + 4096.0).to_u64() * 0x85EBCA77) & mask
+    h = ((h ^ (h >> 15)) * 0x2C1B3C6D) & mask
+    h = ((h ^ (h >> 12)) * 0x297A2D39) & mask
+    ((h ^ (h >> 15)) >> 8).to_f32() / 16777216.0
+}
+
+/// A brush stroke that is pointed at both ends and `w` wide in the middle.
+priv fn brush(ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32, w: f32) -> visual.Path {
+    let dx = bx - ax
+    let dy = by - ay
+    let n = std.f32.max((dx * dx + dy * dy).sqrt(), 0.01)
+    let p = visual.Path.new()
+    p.move_to(ax, ay)
+    p.quad_to(cx - dy / n * w, cy + dx / n * w, bx, by)
+    p.quad_to(cx + dy / n * w, cy - dx / n * w, ax, ay)
+    p.close()
+    p
+}
+
+priv fn leaf(mut s: visual.Scene, x: f32, y: f32, length: f32, degrees: f32, light: visual.Color, dark: visual.Color) {
+    let t = visual.Transform.turn(degrees).translate(x, y)
+    let half = brush(0.0, 0.0, length * 0.45, 0.0, length, 0.0, length * 0.3)
+    s.fill(half.transformed(t), visual.Paint.linear(t.apply(visual.Point.at(0.0, -length * 0.16)), t.apply(visual.Point.at(0.0, length * 0.16)), visual.stops([light, dark])))
+    let veins = visual.Path.line(0.0, 0.0, length * 0.95, 0.0)
+    for i in 1..8u32 {
+        let k = i.to_f32() / 8.0
+        let reach = length * 0.24 * (k * (1.0 - k)) * 2.0
+        for side in [-1.0f32, 1.0] {
+            veins.move_to(length * k * 0.92, 0.0)
+            veins.quad_to(length * k * 0.92 + reach * 0.5, side * reach * 0.6, length * k * 0.92 + reach, side * reach)
+        }
+    }
+    s.stroke(veins.transformed(t), .Solid(light.mix(visual.Color.gray(1.0), 0.25).faded(0.35)), visual.Stroke { width: 2.0 })
+}
+
+/// Everything a hair asks about its place: the dark bands of the face and of the body.
+struct Coat { face: Vec<Stripe>, flank: Vec<Stripe> }
+
+/// A band along a curve, widest in the middle. `reach` bounds it for quick rejection.
+struct Stripe { points: Vec<visual.Point>, width: f32, center: visual.Point, reach: f32 }
+
+priv fn stripe(ax: f32, ay: f32, cx: f32, cy: f32, bx: f32, by: f32, width: f32) -> Stripe {
+    let a = visual.Point.at(ax, ay)
+    let c = visual.Point.at(cx, cy)
+    let b = visual.Point.at(bx, by)
+    let points = [a.lerp(c, i.to_f32() / 10.0).lerp(c.lerp(b, i.to_f32() / 10.0), i.to_f32() / 10.0) for i in 0..11u32]
+    let center = a.lerp(b, 0.5).lerp(c, 0.5)
+    let reach: f32 = 0.0
+    for p in points { reach = std.f32.max(reach, p.sub(center).length()) }
+    Stripe { points, width, center, reach: reach + width * 2.5 }
+}
+
+priv fn smooth(from: f32, to: f32, v: f32) -> f32 {
+    let t = std.f32.clamp((v - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn blend(a: visual.Color, b: visual.Color, t: f32) -> visual.Color {
+    visual.Color.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0)
+}
+
+priv fn wobble(x: f32, y: f32, scale: f32, seed: u32) -> f32 { visual.Texture { kind: .Fbm, scale, seed }.value(x, y, 1.0) - 0.5 }
+
+/// The same bands on both sides, but never the same twice: each end moves on its own.
+priv fn face_stripes() -> Vec<Stripe> {
+    let plan = [
+        [8.0f32, -300.0, 52.0, -322.0, 122.0, -286.0, 8.0], [12.0, -262.0, 70.0, -292.0, 168.0, -236.0, 10.0]
+        [9.0, -224.0, 62.0, -252.0, 142.0, -204.0, 8.5], [14.0, -188.0, 40.0, -208.0, 92.0, -190.0, 5.5]
+        [238.0, -222.0, 204.0, -198.0, 182.0, -150.0, 9.5], [288.0, -160.0, 244.0, -150.0, 212.0, -104.0, 10.0]
+        [322.0, -92.0, 262.0, -86.0, 206.0, -36.0, 10.0], [350.0, -20.0, 284.0, -22.0, 224.0, 26.0, 10.5]
+        [350.0, 36.0, 262.0, 50.0, 238.0, 146.0, 11.5], [372.0, 112.0, 298.0, 124.0, 272.0, 226.0, 11.5]
+        [362.0, 216.0, 312.0, 228.0, 276.0, 312.0, 10.5], [150.0, -62.0, 186.0, -54.0, 214.0, -6.0, 6.0]
+        [262.0, -30.0, 214.0, 6.0, 196.0, 62.0, 6.5], [236.0, 372.0, 226.0, 330.0, 214.0, 288.0, 8.0]
+    ]
+    let out = [stripe(1.0, -322.0, 5.0, -250.0, -3.0, -172.0, 5.0)]
+    for side in [-1.0f32, 1.0] {
+        for i in 0..plan.len() {
+            let v = plan[i]
+            let lane = 300.0 + side * 40.0
+            let j = [(rnd(i.to_u32(), lane + n.to_f32()) - 0.5) * 22.0 for n in 0..6u32]
+            out.push(stripe(side * (v[0] + j[0] * 0.5), v[1] + j[1], side * (v[2] + j[2]), v[3] + j[3], side * (v[4] + j[4]), v[5] + j[5], v[6] * (0.8 + rnd(i.to_u32(), lane + 9.0) * 0.45)))
+        }
+    }
+    out
+}
+
+priv fn flank_stripes() -> Vec<Stripe> {
+    let out: Vec<Stripe> = []
+    for i in 0..9u32 {
+        for side in [-1.0f32, 1.0] {
+            let y = 170.0 + i.to_f32() * 66.0 + rnd(i, 330.0 + side) * 34.0
+            out.push(stripe(side * 620.0, y - 60.0, side * (380.0 + rnd(i, 340.0 + side) * 60.0), y + 46.0, side * (150.0 + rnd(i, 350.0 + side) * 90.0), y + 6.0, 15.0 + rnd(i, 360.0 + side) * 9.0))
+        }
+    }
+    out
+}
+
+/// 1 inside a dark band, 0 outside, with a ragged border.
+priv fn darkness(bands: [Stripe], x: f32, y: f32) -> f32 {
+    let most: f32 = 0.0
+    let p = visual.Point.at(x + wobble(x, y, 46.0, 5) * 16.0, y + wobble(x, y, 46.0, 6) * 16.0)
+    for b in bands {
+        if p.sub(b.center).length() > b.reach { continue }
+        for i in 0..10u64 {
+            let a = b.points[i]
+            let d = b.points[i + 1].sub(a)
+            let v = p.sub(a)
+            let t = std.f32.clamp((v.x * d.x + v.y * d.y) / (d.x * d.x + d.y * d.y), 0.0, 1.0)
+            let along = (i.to_f32() + t) / 10.0
+            let w = b.width * (along * (1.0 - along) * 4.0).sqrt()
+            let off = p.sub(a.add(d.scaled(t))).length()
+            most = std.f32.max(most, 1.0 - smooth(w * 0.75, w * 1.2 + 1.5, off))
+        }
+    }
+    most
+}
+
+/// 1 in the middle of a tilted ellipse, fading to 0 at its rim.
+priv fn patch(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32, degrees: f32, soft: f32) -> f32 {
+    let (sin, cos) = (degrees * 0.017453293).sin_cos()
+    let u = ((x - cx) * cos + (y - cy) * sin) / rx
+    let v = ((y - cy) * cos - (x - cx) * sin) / ry
+    1.0 - smooth(1.0 - soft, 1.0 + soft, (u * u + v * v).sqrt() + wobble(x, y, 38.0, 9) * 0.35)
+}
+
+/// The coat's own colour, before light.
+priv fn face_color(bands: [Stripe], x: f32, y: f32) -> visual.Color {
+    let ax = x.abs()
+    let orange = blend(visual.Color.of(0xDB7A2B), visual.Color.of(0xB4551B), smooth(-40.0, -330.0, y))
+    orange = blend(orange, visual.Color.of(0xC97B3C), patch(ax, y, 0.0, 60.0, 62.0, 110.0, 0.0, 0.4))
+    let pale: f32 = 0.0
+    pale = std.f32.max(pale, patch(ax, y, 122.0, -128.0, 66.0, 30.0, 14.0, 0.35))
+    pale = std.f32.max(pale, patch(ax, y, 128.0, -28.0, 58.0, 19.0, 14.0, 0.4) * 0.9)
+    pale = std.f32.max(pale, patch(ax, y, 92.0, 226.0, 128.0, 86.0, 8.0, 0.25))
+    pale = std.f32.max(pale, patch(ax, y, 0.0, 340.0, 190.0, 110.0, 0.0, 0.25))
+    pale = std.f32.max(pale, patch(ax, y, 316.0, 200.0, 112.0, 176.0, -14.0, 0.35))
+    let base = blend(orange, visual.Color.of(0xEFE3CF), pale)
+    blend(base, visual.Color.of(0x17100D), darkness(bands, x, y))
+}
+
+/// How far the face stands out towards the viewer; its slope decides the light.
+priv fn relief(x: f32, y: f32) -> f32 {
+    let ax = x.abs()
+    let skull = 1.0 - (x / 400.0) * (x / 400.0) - ((y - 30.0) / 450.0) * ((y - 30.0) / 450.0)
+    let h = std.f32.max(skull, 0.0).sqrt() * 250.0
+    h += bump(ax, y, 72.0, 220.0, 78.0, 62.0) * 74.0
+    h += bump(ax, y, 0.0, 330.0, 74.0, 50.0) * 46.0
+    h += bump(ax, y, 0.0, 60.0, 50.0, 130.0) * 50.0
+    h += bump(ax, y, 112.0, -132.0, 62.0, 34.0) * 24.0
+    h -= bump(ax, y, 104.0, -66.0, 50.0, 34.0) * 30.0
+    h += bump(ax, y, 205.0, 60.0, 80.0, 90.0) * 22.0
+    h
+}
+
+priv fn bump(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let u = (x - cx) / rx
+    let v = (y - cy) / ry
+    (-(u * u + v * v)).exp()
+}
+
+/// `color` under the key light from the upper left and a green bounce from the jungle.
+priv fn lit(color: visual.Color, slope_x: f32, slope_y: f32, shade: f32) -> visual.Color {
+    let n = 1.0 / (slope_x * slope_x + slope_y * slope_y + 1.0).sqrt()
+    let key = std.f32.max((slope_x * 0.52 + slope_y * 0.56 + 0.645) * n, 0.0) * shade
+    visual.Color.rgba(color.r * (0.34 + key * 0.98), color.g * (0.31 + key * 0.94), color.b * (0.30 + key * 0.86), 1.0)
+}
+
+priv fn face_light(color: visual.Color, x: f32, y: f32) -> visual.Color {
+    let h = relief(x, y)
+    // Folds that light does not reach: under the muzzle, beside the nose, around the eyes.
+    let fold = 1.0 - 0.42 * bump(x.abs(), y - x.abs() * 0.5, 60.0, 252.0, 80.0, 15.0) - 0.35 * bump(x.abs(), y, 88.0, 130.0, 26.0, 40.0) - 0.3 * bump(x.abs(), y, 106.0, -66.0, 50.0, 26.0) - 0.45 * smooth(330.0, 450.0, y)
+    lit(color, (relief(x + 2.0, y) - h) * 0.5, (relief(x, y + 2.0) - h) * 0.5, fold)
+}
+
+/// Which way the hair lies: up the bridge and forehead, out over the cheeks, down the chin,
+/// and always away from the eyes.
+priv fn lie(x: f32, y: f32) -> visual.Point {
+    let source_y: f32 = 112.0
+    let v = visual.Point.at(x * 1.15, y - source_y)
+    let d = v.scaled(1.0 / std.f32.max(v.length(), 1.0))
+    let side = if x < 0.0 { -1.0f32 } else { 1.0 }
+    let from_eye = visual.Point.at(x - side * 108.0, (y + 66.0) * 1.4)
+    let near = (-(from_eye.length() / 58.0) * (from_eye.length() / 58.0)).exp()
+    d = d.add(from_eye.scaled(near * 1.6 / std.f32.max(from_eye.length(), 1.0)))
+    // Cheek and muzzle hair hangs.
+    d = d.add(visual.Point.at(0.0, 0.55 * smooth(90.0, 300.0, x.abs()) * smooth(-60.0, 160.0, y)))
+    d.scaled(1.0 / std.f32.max(d.length(), 0.01))
+}
+
+/// Distance from the nose to the edge of the skull, by direction; 0 is up, 180 down.
+priv fn skull_edge(degrees: f32, side: f32) -> f32 {
+    let at = [0.0f32, 20.0, 40.0, 60.0, 80.0, 100.0, 115.0, 130.0, 150.0, 180.0]
+    let r = [432.0f32, 432.0, 414.0, 372.0, 342.0, 350.0, 356.0, 344.0, 318.0, 306.0]
+    let i: u64 = 0
+    while i < 8 && degrees > at[i + 1] { i += 1 }
+    let k = smooth(at[i], at[i + 1], degrees)
+    (r[i] + (r[i + 1] - r[i]) * k) * (1.0 + side * 0.012)
+}
+
+/// One tapered hair, curved a little to one side.
+priv fn hair(mut s: visual.Scene, x: f32, y: f32, way: visual.Point, length: f32, bend: f32, width: f32, color: visual.Color) {
+    let mx = x + way.x * length * 0.5
+    let my = y + way.y * length * 0.5
+    let ex = x + (way.x - way.y * bend) * length
+    let ey = y + (way.y + way.x * bend) * length
+    s.fill(brush(x, y, mx, my, ex, ey, width), .Solid(color))
+}
+
+/// Undercoat, coat and guard hairs. Within a layer, hairs are laid from the rim towards the
+/// nose, so that each lies over the roots of the next one out.
+priv fn face(mut s: visual.Scene, coat: Coat) {
+    let skin = visual.Path.new()
+    for i in 0..72u32 {
+        let a = i.to_f32() * 5.0
+        let side = if a > 180.0 { -1.0f32 } else { 1.0 }
+        let r = skull_edge(if a > 180.0 { 360.0 - a } else { a }, side) * 0.97
+        let (sin, cos) = (a * 0.017453293).sin_cos()
+        if i == 0 { skin.move_to(sin * r, 112.0 - cos * r) } else { skin.line_to(sin * r, 112.0 - cos * r) }
+    }
+    skin.close()
+    s.fill(skin, visual.Paint.of(0x4A2413))
+    let counts = [15000u32, 36000, 9000]
+    let widths = [3.4f32, 1.9, 1.05]
+    let lengths = [0.8f32, 1.0, 1.45]
+    let tones = [0.74f32, 1.0, 1.16]
+    for layer in 0..3u64 {
+        let lane = 400.0 + layer.to_f32() * 20.0
+        for i in 0..counts[layer] {
+            let out = (1.0 - (i.to_f32() + rnd(i, lane) * 900.0) / (counts[layer].to_f32() + 900.0)).sqrt()
+            let a = rnd(i, lane + 1.0) * 360.0
+            let side = if a > 180.0 { -1.0f32 } else { 1.0 }
+            let r = skull_edge(if a > 180.0 { 360.0 - a } else { a }, side) * out
+            let (sin, cos) = (a * 0.017453293).sin_cos()
+            let x = sin * r
+            let y = 112.0 - cos * r
+            let ax = x.abs()
+            let grow = 9.0 + 24.0 * smooth(50.0, 330.0, r) + 34.0 * smooth(190.0, 330.0, ax) * smooth(-40.0, 140.0, y) + 26.0 * smooth(330.0, 420.0, y)
+            let length = grow * lengths[layer] * (0.6 + rnd(i, lane + 2.0) * 0.85)
+            let clump = wobble(x, y, 26.0, 21) * 0.9
+            let bend = clump + (rnd(i, lane + 3.0) - 0.5) * 0.42
+            let tone = tones[layer] * (0.8 + rnd(i, lane + 4.0) * 0.4) * (1.0 + wobble(x, y, 18.0, 22) * 0.45)
+            let c = face_light(face_color(coat.face, x, y), x, y)
+            hair(mut s, x, y, lie(x, y), length, bend, widths[layer] * (0.75 + rnd(i, lane + 5.0) * 0.5), visual.Color.rgba(c.r * tone, c.g * tone, c.b * tone, if layer == 2 { 0.8 } else { 1.0 }))
+        }
+    }
+}
+
+priv fn body(mut s: visual.Scene, coat: Coat) {
+    s.fill(visual.Path.svg("M-240 120 C-420 210 -540 420 -580 760 H580 C540 420 420 210 240 120 Z") ?? visual.Path.new(), visual.Paint.of(0x2A130A))
+    for i in 0..30000u32 {
+        let y = 780.0 - (i.to_f32() + rnd(i, 500.0) * 1200.0) / 31200.0 * 640.0
+        let half = 235.0 + (y - 120.0) * 0.62 - (y - 120.0) * (y - 120.0) * 0.00018
+        let x = (rnd(i, 501.0) * 2.0 - 1.0) * half
+        let ax = x.abs() / half
+        let base = blend(visual.Color.of(0xC0642A), visual.Color.of(0x8A3E17), smooth(300.0, 760.0, y))
+        base = blend(base, visual.Color.of(0xE6D8C2), patch(x, y, 10.0, 560.0, 165.0, 330.0, 0.0, 0.4))
+        base = blend(base, visual.Color.of(0x140D0B), darkness(coat.flank, x, y))
+        let c = lit(base, -x / half * 0.9, 0.1, 0.72 - 0.35 * smooth(520.0, 200.0, y) - 0.2 * ax)
+        let tone = 0.7 + rnd(i, 502.0) * 0.5
+        let way = visual.Point.at(x / half * 0.55, 1.0)
+        hair(mut s, x, y, way.scaled(1.0 / way.length()), 34.0 + rnd(i, 503.0) * 46.0, wobble(x, y, 60.0, 23) * 1.2 + (rnd(i, 504.0) - 0.5) * 0.3, 2.4, visual.Color.rgba(c.r * tone, c.g * tone, c.b * tone, 1.0))
+    }
+}
+
+/// Small and round, set wide apart: a dark hollow, a short-haired rim and long pale hair inside.
+priv fn ear(mut s: visual.Scene, side: f32) {
+    let c = visual.Point.at(side * 226.0, -276.0 + side * 5.0)
+    let tilt = side * 24.0
+    let place = visual.Transform.turn(tilt).translate(c.x, c.y)
+    s.fill(visual.Path.ellipse(0.0, 0.0, 74.0, 84.0).transformed(place), visual.Paint.of(0x5A2A14))
+    s.fill(visual.Path.ellipse(-side * 6.0, 12.0, 52.0, 62.0).transformed(place), visual.Paint.radial(place.apply(visual.Point.at(0.0, 20.0)), 70.0, visual.stops([visual.Color.of(0x1C0D09), visual.Color.of(0x54301F)])))
+    for i in 0..5200u32 {
+        let a = (rnd(i, 600.0 + side) * 280.0 - 230.0) * 0.017453293
+        let k = 1.02 - 0.3 * (i.to_f32() / 5200.0) - rnd(i, 602.0 + side) * 0.05
+        let (b, u) = a.sin_cos()
+        let p = place.apply(visual.Point.at(u * 74.0 * k, b * 84.0 * k))
+        let q = place.apply(visual.Point.at(u * 84.0 * k, b * 95.0 * k))
+        let way = q.sub(p)
+        let edge = smooth(0.8, 0.93, k)
+        let base = blend(visual.Color.of(0xC4702F), visual.Color.of(0x1B120E), edge * smooth(-0.2, -0.75, b))
+        let light = lit(base, -u * 0.5, -b * 0.6, 0.85)
+        let tone = 0.75 + rnd(i, 604.0 + side) * 0.5
+        hair(mut s, p.x, p.y, way.scaled(1.0 / std.f32.max(way.length(), 0.1)), 12.0 + rnd(i, 606.0 + side) * 13.0, (rnd(i, 608.0 + side) - 0.5) * 0.8, 1.5, visual.Color.rgba(light.r * tone, light.g * tone, light.b * tone, 1.0))
+    }
+    for i in 0..900u32 {
+        let k = rnd(i, 610.0 + side)
+        let p = place.apply(visual.Point.at(-side * (58.0 - k * 74.0), 10.0 + k * 66.0 + rnd(i, 612.0 + side) * 12.0))
+        let goal = place.apply(visual.Point.at(side * (4.0 + k * 34.0) + (rnd(i, 614.0 + side) - 0.5) * 34.0, -46.0 + k * 42.0 + rnd(i, 616.0 + side) * 34.0))
+        let way = goal.sub(p)
+        let n = std.f32.max(way.length(), 0.1)
+        let tone = 0.42 + rnd(i, 618.0 + side) * 0.5
+        hair(mut s, p.x, p.y, way.scaled(1.0 / n), n * (0.6 + rnd(i, 620.0 + side) * 0.4), (rnd(i, 622.0 + side) - 0.5) * 0.5, 1.3, visual.Color.rgba(0.95 * tone, 0.87 * tone, 0.76 * tone, 0.9))
+    }
+}
+
+/// A small eye: round pupil, iris filling the opening, dark wet lids that end in a tear line.
+priv fn eye(mut s: visual.Scene, side: f32) fails { visual.Error } {
+    let t = visual.Transform.scale_by(side, 1.0).translate(0.0, if side > 0.0 { -2.0 } else { 1.0 })
+    let c = t.apply(visual.Point.at(107.0, -66.0))
+    s.group(visual.Layer { name: "lids", effects: [.Blur { sigma: 1.6 }] }) { mut g =>
+        g.fill(visual.Path.svg("M54 -22 C56 -40 64 -52 74 -66 C88 -90 122 -98 152 -84 C158 -80 160 -76 164 -72 C152 -56 134 -42 108 -40 C92 -40 80 -44 72 -40 C68 -30 62 -22 54 -22 Z")?.transformed(t), visual.Paint.of(0x120A08))
+    }
+    let opening = visual.Path.svg("M74 -58 C84 -82 118 -90 146 -77 C138 -58 122 -47 104 -47 C90 -47 82 -51 74 -58 Z")?.transformed(t)
+    s.group(visual.Layer { name: "eyeball", clip: .Some(opening.clone()) }) { mut g =>
+        g.fill(opening, visual.Paint.of(0x6B4A22))
+        g.fill(visual.Path.circle(c.x, c.y, 25.0), visual.Paint.of(0x2A1606))
+        g.fill(visual.Path.circle(c.x, c.y, 23.0), visual.Paint.radial(visual.Point.at(c.x + 3.0, c.y + 6.0), 25.0, visual.stops([visual.Color.of(0xE9C65A), visual.Color.of(0xC08A24), visual.Color.of(0x6E420E)])))
+        for i in 0..90u32 {
+            let (b, a) = (i.to_f32() * 0.0698 + rnd(i, 650.0) * 0.05).sin_cos()
+            g.fill(brush(c.x + a * 9.0, c.y + b * 9.0, c.x + a * 15.0, c.y + b * 15.0, c.x + a * 22.0, c.y + b * 22.0, 0.7), .Solid(if rnd(i, 651.0) > 0.5 { visual.Color.of(0xF7E08E).faded(0.45) } else { visual.Color.of(0x5A3408).faded(0.55) }))
+        }
+        g.fill(visual.Path.circle(c.x, c.y, 8.6), visual.Paint.of(0x060303))
+        let brow = visual.Rect.new(c.x - 50.0, -92.0, 100.0, 34.0)
+        g.fill(visual.Path.rect(brow), visual.Paint.across(brow, 180.0, visual.stops([visual.Color.rgba(0.03, 0.01, 0.0, 0.95), visual.Color.rgba(0.03, 0.01, 0.0, 0.0)])))
+    }
+    s.group(visual.Layer { name: "glint", effects: [.Blur { sigma: 0.7 }] }) { mut g => g.fill(visual.Path.ellipse(c.x - 7.0, c.y - 7.5, 4.6, 3.4), visual.Paint.of(0xF6FAFF)) }
+}
+
+priv fn nose_and_mouth(mut s: visual.Scene) fails { visual.Error } {
+    let dark = visual.Color.of(0x1A0C09)
+    s.group(visual.Layer { name: "mouth", effects: [.Blur { sigma: 2.2 }] }) { mut g =>
+        let line = visual.Path.svg("M1 184 C-1 204 2 218 0 234 C22 250 48 262 78 276 C104 288 128 300 146 316 M0 234 C-24 252 -52 264 -82 279 C-106 290 -128 304 -144 322")?
+        g.stroke(line, .Solid(dark), visual.Stroke { width: 5.5, cap: .Round, join: .Round })
+    }
+    let pad = visual.Path.svg("M-64 128 C-52 112 -24 112 0 116 C24 112 52 112 64 128 C70 144 52 160 34 168 C20 174 10 184 1 192 C-10 184 -20 174 -34 168 C-54 160 -70 144 -64 128 Z")?
+    s.group(visual.Layer { name: "nose", effects: [.InnerShadow { dx: -4.0, dy: -9.0, sigma: 8.0, color: visual.Color.of(0x3A1512).faded(0.85) }, .OuterGlow { sigma: 3.0, color: dark.faded(0.8) }] }) { mut g =>
+        g.fill(pad, visual.Paint.across(visual.Rect.new(-66.0, 112.0, 132.0, 80.0), 180.0, visual.stops([visual.Color.of(0xC98272), visual.Color.of(0xA95B50), visual.Color.of(0x7C3B35)])))
+    }
+    s.group(visual.Layer { name: "nostrils", effects: [.Blur { sigma: 1.5 }] }) { mut g =>
+        for side in [-1.0f32, 1.0] { g.fill(visual.Path.svg("M20 150 C24 138 42 134 56 140 C62 144 58 152 48 153 C38 152 30 156 20 150 Z")?.transformed(visual.Transform.scale_by(side, 1.0)), .Solid(dark)) }
+        g.fill(brush(0.0, 152.0, 1.0, 172.0, 1.0, 192.0, 2.4), .Solid(dark))
+    }
+    s.group(visual.Layer { name: "whisker roots", effects: [.Blur { sigma: 1.1 }], opacity: 0.75 }) { mut g =>
+        for side in [-1.0f32, 1.0] { for row in 0..4u32 { for k in 0..5u32 {
+            let n = row * 5 + k
+            g.fill(visual.Path.circle(side * (58.0 + k.to_f32() * 19.0 + rnd(n, 660.0 + side) * 7.0), 192.0 + row.to_f32() * 17.0 + k.to_f32() * 3.0 + rnd(n, 662.0 + side) * 6.0, 2.5), .Solid(dark))
+        } } }
+    }
+}
+
+/// Thick at the root, thin at the tip, no two alike.
+priv fn whiskers(mut s: visual.Scene) {
+    for side in [-1.0f32, 1.0] {
+        for i in 0..15u32 {
+            let lane = 670.0 + side * 3.0
+            let row = (i % 4).to_f32()
+            let x = side * (70.0 + rnd(i, lane) * 60.0)
+            let y = 194.0 + row * 17.0
+            let reach = 190.0 + rnd(i, lane + 1.0) * 170.0
+            let drop = -50.0 + row * 42.0 + rnd(i, lane + 2.0) * 50.0
+            let w = visual.Path.new()
+            w.move_to(x, y - 1.3)
+            w.quad_to(x + side * reach * 0.5, y + drop * 0.1 - 14.0, x + side * reach, y + drop)
+            w.quad_to(x + side * reach * 0.5, y + drop * 0.1 - 11.6, x, y + 1.3)
+            w.close()
+            s.fill(w, .Solid(visual.Color.of(0xFBF6EA).faded(0.85)))
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/tiger.png")?
+}

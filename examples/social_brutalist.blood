@@ -1,0 +1,43 @@
+namespace examples.social_brutalist
+
+/// Loud square post for a zine fair.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1080, 1080, move fonts)?
+    let t = visual.Theme.of(.Brutalist)
+    let ink = visual.Paint.Solid(t.ink)
+    s.background(.Solid(t.background))
+    let page = s.frame().inset(44.0)
+
+    let head = visual.TextStyle { size: 100.0, ..t.display.clone() }
+    let size = s.fonts().size_to_fit("ZINE", head, page.w)?
+    let _ = s.text("ZINE", page.x - size * 0.035, 372.0, t.display_at(size), ink)?
+
+    // A burst sits over the headline's corner, turned against the grid.
+    s.group(visual.Layer { name: "burst", transform: visual.Transform.turn_about(visual.Point.at(842.0, 470.0), -12.0) }) { mut g =>
+        let star = visual.Path.star(842.0, 470.0, 184.0, 140.0, 18)
+        g.fill(star.transformed(visual.Transform.move_by(10.0, 10.0)), ink)
+        g.fill(star, .Solid(t.accent))
+        g.stroke(star, ink, visual.Stroke { width: 5.0 })
+        g.centered("FREE", visual.Rect.new(692.0, 402.0, 300.0, 80.0), visual.TextStyle { size: 76.0, letter_spacing: -0.01, ..t.display.clone() }, .Solid(visual.Color.gray(1.0)))?
+        g.centered("entry all day", visual.Rect.new(692.0, 478.0, 300.0, 50.0), t.label_at(24.0), .Solid(visual.Color.gray(1.0)))?
+    }
+
+    let card = visual.Rect.new(page.x, 440.0, 560.0, 330.0)
+    s.card(card, t)
+    let _ = s.text("Fair", card.x + 28.0, card.y + 176.0, t.display_at(196.0), .Solid(t.accent_two))?
+    let _ = s.text_box("80 tables of stapled, folded and hand-sewn paper.", visual.Rect.new(card.x + 34.0, card.y + 208.0, 490.0, 100.0), t.body_at(27.0), ink)?
+
+    let cells = visual.Rect.new(page.x, 822.0, page.w - 12.0, 200.0).columns_by([1.2, 1.0, 1.0], 26.0)
+    let titles = ["SAT 12 JUNE", "11 TO 19", "DOCK 4"]
+    let notes = ["Bring coins and a tote bag", "Last tables pack at 18:30", "Tram 7, stop Harbour"]
+    for i in 0..3u64 {
+        s.card(cells[i], visual.Theme { surface: if i == 1 { visual.Color.of(0xFF8A3D) } else { visual.Color.gray(1.0) }, ..t.clone() })
+        let _ = s.text(titles[i], cells[i].x + 22.0, cells[i].y + 62.0, t.display_at(41.0), ink)?
+        let _ = s.text_box(notes[i], visual.Rect.new(cells[i].x + 22.0, cells[i].y + 88.0, cells[i].w - 44.0, 90.0), t.body_at(21.0), ink)?
+    }
+    s
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/social_brutalist.png")?
+}

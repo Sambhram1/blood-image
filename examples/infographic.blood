@@ -1,0 +1,73 @@
+namespace examples.infographic
+
+/// Data story: where a city's water goes. Bars, a donut and a ranked table share one grid.
+pub fn draw(move fonts: visual.Fonts) -> visual.Scene fails { visual.Error } {
+    let s = visual.Scene.new(1080, 1620, move fonts)?
+    let t = visual.Theme { background: visual.Color.of(0xF3F1EC), surface: visual.Color.gray(1.0), ink: visual.Color.of(0x16232E), muted: visual.Color.of(0x5A6872), accent: visual.Color.of(0x1273B8), accent_two: visual.Color.of(0xE07A3F), line: visual.Color.of(0xDAD6CD), radius: 10.0, ..visual.Theme.of(.Corporate) }
+    let ink = visual.Paint.Solid(t.ink)
+    let muted = visual.Paint.Solid(t.muted)
+    s.background(.Solid(t.background))
+    let page = s.frame().inset(72.0)
+
+    let head = s.text_box("Showers take three times as much water as gardens", visual.Rect.new(page.x, page.y - 8.0, 860.0, 220.0), t.display_at(66.0), ink)?
+    let _ = s.text("Household use, litres per person per day, 2025 (illustrative figures)", page.x, page.y + head.height + 30.0, t.body_at(22.0), muted)?
+
+    let top = page.y + head.height + 72.0
+    let (upper, lower) = visual.Rect.new(page.x, top, page.w, page.bottom() - top).cut_top(640.0)
+    bars(mut s, upper, t)?
+    let halves = lower.pad(28.0, 0.0, 48.0, 0.0).columns_by([1.0, 1.15], 28.0)
+    donut(mut s, halves[0], t)?
+    table(mut s, halves[1], t)?
+    let _ = s.text("Fictional sample data, drawn with Blood Visual", page.x, page.bottom() + 6.0, t.body_at(17.0), muted)?
+    s
+}
+
+priv fn bars(mut s: visual.Scene, area: visual.Rect, t: visual.Theme) fails { visual.Error } {
+    s.card(area, t)
+    let names = ["Shower", "Toilet", "Laundry", "Taps", "Garden", "Dishes", "Leaks"]
+    let values = [47.0f32, 33.0, 22.0, 19.0, 14.0, 9.0, 6.0]
+    let inner = area.pad(36.0, 40.0, 32.0, 40.0)
+    let rows = inner.rows(7, 18.0)
+    let longest = inner.w - 130.0 - 90.0
+    for i in 0..7u64 {
+        let r = rows[i]
+        let hot = i == 0
+        let bar = visual.Rect.new(r.x + 130.0, r.y + 10.0, longest * values[i] / values[0], r.h - 20.0)
+        let middle = r.y + r.h / 2.0
+        let _ = s.text(names[i], r.x, middle + 9.0, visual.TextStyle { size: 25.0, weight: if hot { 700 } else { 400 } }, .Solid(t.ink))?
+        let color = if hot { t.accent } else { t.accent.mix(t.surface, 0.55) }
+        s.fill(visual.Path.rounded_rect_each(bar, 0.0, 6.0, 6.0, 0.0), .Solid(color))
+        let _ = s.text("${values[i].to_u32()}", bar.right() + 16.0, middle + 10.0, visual.TextStyle { size: 28.0, weight: 600 }, .Solid(t.ink))?
+    }
+    s.rule(visual.Point.at(inner.x + 130.0, inner.y), visual.Point.at(inner.x + 130.0, inner.bottom()), t.ink, 2.0)
+}
+
+priv fn donut(mut s: visual.Scene, area: visual.Rect, t: visual.Theme) fails { visual.Error } {
+    s.card(area, t)
+    let _ = s.text("Heated water", area.x + 32.0, area.y + 52.0, t.label_at(24.0), .Solid(t.ink))?
+    let c = visual.Point.at(area.x + area.w / 2.0, area.y + 222.0)
+    let share: f32 = 0.42
+    s.fill(visual.Path.wedge(c, 136.0, 92.0, -90.0, 360.0 * share - 1.5), .Solid(t.accent_two))
+    s.fill(visual.Path.wedge(c, 136.0, 92.0, 360.0 * share - 90.0, 360.0 * (1.0 - share) - 1.5), .Solid(t.line))
+    s.centered("42%", visual.Rect.new(c.x - 80.0, c.y - 40.0, 160.0, 80.0), t.display_at(54.0), .Solid(t.ink))?
+    let _ = s.text_box("Most of the energy bill for water is the heat, not the litres.", visual.Rect.new(area.x + 32.0, area.y + 392.0, area.w - 64.0, 70.0), t.body_at(19.0), .Solid(t.muted))?
+}
+
+priv fn table(mut s: visual.Scene, area: visual.Rect, t: visual.Theme) fails { visual.Error } {
+    s.card(area, t)
+    let _ = s.text("Cheapest ways to save", area.x + 32.0, area.y + 52.0, t.label_at(24.0), .Solid(t.ink))?
+    let what = ["Low-flow shower head", "Fix a dripping tap", "Full laundry loads", "Dual-flush toilet"]
+    let saves = ["14 L", "5 L", "7 L", "11 L"]
+    let rows = area.pad(80.0, 32.0, 24.0, 32.0).rows(4, 0.0)
+    for i in 0..4u64 {
+        let r = rows[i]
+        s.rule(visual.Point.at(r.x, r.y), visual.Point.at(r.right(), r.y), t.line, 1.5)
+        let y = r.y + r.h / 2.0 + 8.0
+        let _ = s.text(what[i], r.x, y, t.body_at(23.0), .Solid(t.ink))?
+        let _ = s.text(saves[i], r.right(), y, visual.TextStyle { size: 25.0, weight: 700, align: .Right }, .Solid(t.accent))?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    visual.finish(draw(visual.Fonts.load("assets/fonts")?)?, "out/infographic.png")?
+}

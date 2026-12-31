@@ -1,0 +1,110 @@
+namespace visual
+
+/// A single bright sample in the middle of an odd-sized field.
+priv fn spike(n: u64) -> Vec<f32> {
+    let d: Vec<f32> = Vec.filled(n * n, 0.0)
+    d[n * n / 2] = 1.0
+    d
+}
+
+test "Gaussian blur keeps the total and has the requested spread" {
+    for sigma in [0.8f32, 2.0, 3.5, 8.0] {
+        let n: u64 = 81
+        let d = spike(n)
+        gaussian(mut d, n, n, 1, sigma, .Transparent)
+        let sum: f32 = 0.0
+        let spread: f32 = 0.0
+        for y in 0..n {
+            for x in 0..n {
+                let v = d[y * n + x]
+                let dx = x.to_f32() - 40.0
+                sum += v
+                spread += v * dx * dx
+            }
+        }
+        assert (sum - 1.0).abs() < 0.002
+        assert (spread.sqrt() - sigma).abs() < sigma * 0.02
+        // Symmetric in both axes.
+        assert (d[40 * n + 45] - d[45 * n + 40]).abs() < 1e-6 && (d[40 * n + 45] - d[40 * n + 35]).abs() < 1e-6
+    }
+}
+
+test "an extended border leaves a flat field flat" {
+    for sigma in [1.5f32, 9.0] {
+        let d: Vec<f32> = Vec.filled(400, 0.5)
+        gaussian(mut d, 20, 20, 1, sigma, .Extend)
+        for v in d { assert (v - 0.5).abs() < 1e-4 }
+    }
+}
+
+priv fn square_canvas() -> Canvas fails { Error } {
+    let c = Canvas.new(60, 60)?
+    c.fill_rect(20.0, 20.0, 20.0, 20.0, Color.rgb(1.0, 1.0, 1.0))
+    c
+}
+
+test "shadows stay below and move; inner shadows never leave the shape" {
+    let black = Color.rgb(0.0, 0.0, 0.0)
+    let c = square_canvas()?
+    apply_effect(mut c, .DropShadow { dx: 10.0, dy: 0.0, sigma: 0.0, color: black }, 1.0)
+    assert c.pixel(30, 30) == .Some(Color.rgb(1.0, 1.0, 1.0))
+    assert c.pixel(45, 30) == .Some(black)
+    assert c.pixel(15, 30) == .Some(Color.transparent())
+    let d = square_canvas()?
+    apply_effect(mut d, .InnerShadow { dx: 5.0, dy: 0.0, sigma: 0.0, color: black }, 1.0)
+    assert d.pixel(22, 30) == .Some(black)
+    assert d.pixel(30, 30) == .Some(Color.rgb(1.0, 1.0, 1.0))
+    assert d.pixel(15, 30) == .Some(Color.transparent())
+}
+
+test "neutral settings change nothing" {
+    let texture = Texture { kind: .Perlin }
+    let neutral = [Effect.Blur { sigma: 0.0 }, .BoxBlur { radius: 0.0 }, .Adjust {}, .Grain { amount: 0.0 }, .Vignette { amount: 0.0 }, .Displace { texture, amount: 0.0 }]
+    let before = square_canvas()?.to_raster(.Rgba8)
+    for e in neutral {
+        let c = square_canvas()?
+        apply_effect(mut c, e, 1.0)
+        assert c.to_raster(.Rgba8).bytes.eq(before.bytes)
+    }
+}
+
+test "desaturating gives grey of equal luma" {
+    let c = Canvas.new(1, 1)?
+    c.clear(Color.rgb(0.9, 0.3, 0.1))
+    apply_effect(mut c, .Adjust { saturation: 0.0 }, 1.0)
+    let .Some(p) = c.pixel(0, 0) else { return }
+    assert (p.r - p.g).abs() < 1e-5 && (p.luma() - Color.rgb(0.9, 0.3, 0.1).luma()).abs() < 1e-5
+}
+
+test "textures stay in range, vary, and repeat only with the same seed" {
+    let kinds = [TextureKind.Perlin, .Simplex, .Fbm, .Turbulence, .Ridged, .Voronoi, .Cracks, .Cells, .Marble, .Wood, .Stone, .Metal, .Fabric, .Paper, .Grain, .Organic]
+    for kind in kinds {
+        let lo: f32 = 1.0
+        let hi: f32 = 0.0
+        let changed: u64 = 0
+        for i in 0..150u32 {
+            let x = (i % 15).to_f32() * 13.7 + 0.3
+            let y = (i / 15).to_f32() * 17.9 + 0.6
+            let a = Texture { kind, scale: 40.0, seed: 3 }.value(x, y, 1.0)
+            assert a >= 0.0 && a <= 1.0
+            assert a == Texture { kind, scale: 40.0, seed: 3 }.value(x, y, 1.0)
+            let other = Texture { kind, scale: 40.0, seed: 4 }.value(x, y, 1.0)
+            if a != other { changed += 1 }
+            lo = std.f32.min(lo, a)
+            hi = std.f32.max(hi, a)
+        }
+        assert hi - lo > 0.25
+        assert changed > 30
+    }
+}
+
+test "blurring only the occupied area equals blurring the whole image" {
+    for sigma in [1.2f32, 3.0, 5.5] {
+        let part: Vec<f32> = Vec.filled(90 * 70, 0.0)
+        for y in 20..29u64 { for x in 3..15u64 { part[y * 90 + x] = 1.0 } }
+        let whole = part.clone()
+        gaussian(mut part, 90, 70, 1, sigma, .Transparent)
+        gaussian_all(mut whole, 90, 70, 1, sigma, .Transparent)
+        for i in 0..part.len() { assert((part[i] - whole[i]).abs() < 1e-5) }
+    }
+}

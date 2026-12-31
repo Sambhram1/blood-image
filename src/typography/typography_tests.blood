@@ -1,0 +1,83 @@
+namespace visual
+
+priv fn with_fonts() -> Fonts needs { std.sys.Fs } fails { Error, std.sys.IoError } { Fonts.load("assets/fonts")? }
+
+test "fonts are chosen by family, nearest weight and slant" {
+    provide { std.sys.Host } {
+        let f = with_fonts()?
+        assert f.items[pick_font(f, TextStyle { weight: 720 })?].weight == 700
+        assert f.items[pick_font(f, TextStyle { family: "visual serif", italic: true, weight: 900 })?].italic
+        let got = try pick_font(f, TextStyle { family: "Comic" })
+        assert got.is_err()
+    }
+}
+
+test "kerning tightens AV through GPOS and spacing widens by ems" {
+    provide { std.sys.Host } {
+        let f = with_fonts()?
+        for family in ["Inter", "Visual Serif"] {
+            let on = f.layout("AVAVA", TextStyle { family: family.clone(), size: 100.0 }, .None)?
+            let off = f.layout("AVAVA", TextStyle { family: family.clone(), size: 100.0, kerning: false }, .None)?
+            assert on.width < off.width - 10.0
+            let spaced = f.layout("AVAVA", TextStyle { family: family.clone(), size: 100.0, letter_spacing: 0.1 }, .None)?
+            assert (spaced.width - on.width - 40.0).abs() < 0.01
+        }
+    }
+}
+
+test "wrapping respects the width, newlines and alignment" {
+    provide { std.sys.Host } {
+        let f = with_fonts()?
+        let text = "The quick brown fox jumps over the lazy dog and keeps running\nuntil dusk"
+        let b = f.layout(text, TextStyle { size: 20.0, align: .Center }, .Some(180.0))?
+        assert b.lines.len() >= 4 && b.width <= 180.0
+        assert b.lines[b.lines.len() - 1].text == "until dusk"
+        for l in b.lines { assert (l.x + l.width / 2.0).abs() < 0.01 }
+        assert (b.lines[1].baseline - 25.0).abs() < 1e-4 && b.height == 25.0 * b.lines.len().to_f32()
+        let words = [l.text.clone() for l in b.lines]
+        assert std.text.join(words, " ") == text.replace("\n", " ")
+    }
+}
+
+test "size_to_fit fills the width exactly" {
+    provide { std.sys.Host } {
+        let f = with_fonts()?
+        let style = TextStyle { weight: 900, letter_spacing: -0.02 }
+        let size = f.size_to_fit("HEADLINE", style, 640.0)?
+        assert (f.layout("HEADLINE", TextStyle { size, ..style }, .None)?.width - 640.0).abs() < 0.1
+    }
+}
+
+test "overflow, missing glyphs and off-canvas text are reported" {
+    provide { std.sys.Host } {
+        let s = Scene.new(200, 300, with_fonts()?)?
+        let ink = Paint.Solid(Color.gray(0.0))
+        s.background(.Solid(Color.gray(1.0)))
+        let _ = s.text_box("far too many words for such a small box", Rect.new(10.0, 10.0, 60.0, 20.0), TextStyle {}, ink)?
+        let _ = s.text("字", 20.0, 90.0, TextStyle {}, ink)?
+        let _ = s.text("edge", 180.0, 50.0, TextStyle { size: 30.0 }, ink)?
+        s.text_on_path("does not fit here", Path.line(10.0, 90.0, 40.0, 90.0), 0.0, TextStyle {}, ink)?
+        let found = s.inspect(s.render()?)
+        let kinds = [i.kind for i in found]
+        assert kinds == [IssueKind.TextOverflow, .MissingGlyph, .TextOverflow, .TextOffCanvas]
+    }
+}
+
+test "damaged fonts are refused, not read out of bounds" (seed: u64) {
+    provide { std.sys.Host } {
+        let good = std.sys.Fs.read("assets/fonts/Inter-Regular.ttf")?
+        let f = Fonts.new()
+        assert (try f.add("short", good.slice(0, 300))).is_err()
+        // Corrupt GPOS bytes must only ever give wrong kerning.
+        let random = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1
+        let gpos = table_of(text.font.Face.from_bytes(good)?, b"GPOS").to_vec()
+        for _ in 0..200 {
+            random = random ^ (random << 13)
+            random = random ^ (random >> 7)
+            random = random ^ (random << 17)
+            gpos[random % gpos.len()] = (random >> 32).to_u8()
+        }
+        let k = read_kerning(gpos)
+        for i in 0..80u64 { let _ = kern_pair(k, gpos, i, 80 - i) }
+    }
+}

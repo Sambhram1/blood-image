@@ -1,0 +1,227 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+@derive(Eq, Show)
+pub struct TextStyle {
+    pub family: str = "Inter"
+    pub weight: u32 = 400
+    pub italic: bool = false
+    pub size: f32 = 16.0
+    /// Baseline distance as a multiple of `size`.
+    pub line_height: f32 = 1.25
+    /// Extra space after every character, in ems: 0.1 opens up small capitals, -0.03 tightens headlines.
+    pub letter_spacing: f32 = 0.0
+    /// Extra width of every space, in ems.
+    pub word_spacing: f32 = 0.0
+    pub align: Align = .Left
+    pub kerning: bool = true
+}
+
+@derive(Eq, Show)
+pub struct TextLine { pub text: str, pub x: f32, pub baseline: f32, pub width: f32 }
+
+/// Laid-out text. Coordinates start at the first line's baseline and the anchor `x` of its alignment.
+@derive(Eq, Show)
+pub struct TextBlock {
+    pub outline: Path
+    pub lines: Vec<TextLine>
+    /// The widest line.
+    pub width: f32
+    /// Lines times line height.
+    pub height: f32
+    /// From the top of the first line box down to its baseline.
+    pub ascent: f32
+    /// Characters the font has no glyph for; they are drawn as its "missing" box.
+    pub missing: str
+}
+
+@derive(Copy)
+priv struct Glyph { id: text.font.GlyphId, advance: f32, space: bool }
+
+/// Breaks `content` at `\n` and, when `max_width` is given, between words. A single word wider
+/// than `max_width` stays whole; compare `width` to detect it.
+pub fn Fonts.layout(f: Fonts, content: str, style: TextStyle, max_width: Option<f32>) -> TextBlock fails { Error } {
+    let font = f.items[pick_font(f, style)?]
+    let face = face_of(font)?
+    let em = face.metrics().units_per_em.to_f32()
+    let k = style.size / em
+    let missing = ""
+    let lines: Vec<TextLine> = []
+    let outline = Path.new()
+    let widest: f32 = 0.0
+    let step = style.size * style.line_height
+    for paragraph in content.split("\n") {
+        for line in break_lines(font, face, paragraph, style, max_width, mut missing) {
+            let glyphs = shape_line(font, face, line, style, mut missing)
+            let width = line_width(glyphs, style)
+            let x = match style.align {
+                .Left => 0.0f32
+                .Center => -width / 2.0
+                .Right => -width
+            }
+            let baseline = lines.len().to_f32() * step
+            let pen = x
+            for g in glyphs {
+                draw_glyph(mut outline, face, g.id, Transform.scale_by(k, -k).translate(pen, baseline))?
+                pen += g.advance
+            }
+            widest = std.f32.max(widest, width)
+            lines.push(TextLine { text: line.clone(), x, baseline, width })
+        }
+    }
+    let metrics = face.metrics()
+    let ascent = metrics.ascent.to_f32() * k
+    let descent = metrics.descent.to_f32().abs() * k
+    TextBlock { outline, height: lines.len().to_f32() * step, lines, width: widest, ascent: (step - ascent - descent) / 2.0 + ascent, missing }
+}
+
+/// The largest size at which `content` fits `width` (and its line breaks stay as written).
+pub fn Fonts.size_to_fit(f: Fonts, content: str, style: TextStyle, width: f32) -> f32 fails { Error } {
+    // Everything scales with size, so one measurement decides.
+    let at_100 = f.layout(content, TextStyle { size: 100.0, ..style.clone() }, .None)?
+    if at_100.width <= 0.0 { style.size } else { 100.0 * width / at_100.width }
+}
+
+/// Places each glyph with its middle on the path, turned along it. `offset` is the distance from
+/// the path's start to the text's start. Glyphs beyond the end are dropped and counted.
+priv fn layout_on_path(f: Fonts, content: str, style: TextStyle, path: Path, offset: f32) -> (Path, u64) fails { Error } {
+    let font = f.items[pick_font(f, style)?]
+    let face = face_of(font)?
+    let k = style.size / face.metrics().units_per_em.to_f32()
+    let missing = ""
+    let line = flatten(path, Transform {}, 0.02)
+    let total: f32 = 0.0
+    let end = if line.ends.is_empty() { 0u64 } else { line.ends[0] }
+    for i in 1..end { total += line.points[i].sub(line.points[i - 1]).length() }
+    let glyphs = shape_line(font, face, content, style, mut missing)
+    let width = line_width(glyphs, style)
+    let pen = offset + (match style.align {
+        .Left => 0.0f32
+        .Center => (total - width) / 2.0
+        .Right => total - width
+    })
+    let out = Path.new()
+    let dropped: u64 = 0
+    for g in glyphs {
+        let middle = pen + g.advance / 2.0
+        if point_along(line, end, middle) is .Some(spot) {
+            let turn = Transform { a: spot.1.x, b: spot.1.y, c: -spot.1.y, d: spot.1.x }
+            draw_glyph(mut out, face, g.id, Transform.scale_by(k, -k).translate(-g.advance / 2.0, 0.0).then(turn).translate(spot.0.x, spot.0.y))?
+        } else {
+            dropped += 1
+        }
+        pen += g.advance
+    }
+    (out, dropped)
+}
+
+/// The point at `distance` along the first contour and the direction there.
+priv fn point_along(line: Contours, end: u64, distance: f32) -> Option<(Point, Point)> {
+    if distance < 0.0 { return .None }
+    let left = distance
+    for i in 1..end {
+        let a = line.points[i - 1]
+        let b = line.points[i]
+        let length = b.sub(a).length()
+        if left <= length && length > 0.0 { return .Some((a.lerp(b, left / length), b.sub(a).scaled(1.0 / length))) }
+        left -= length
+    }
+    .None
+}
+
+priv fn face_of(font: Font) -> text.font.Face from { font } fails { Error } {
+    text.font.Face.from_bytes(font.bytes) catch {
+        text.font.Error { .. } => fail Error.BadFont { file: font.family.clone() }
+    }
+}
+
+/// Greedy line breaking. Breaks fall on spaces, which the break swallows.
+priv fn break_lines(font: Font, face: text.font.Face, paragraph: str, style: TextStyle, max_width: Option<f32>, mut missing: str) -> Vec<str> {
+    let .Some(limit) = max_width else { return [paragraph.clone()] }
+    let out: Vec<str> = []
+    let line = ""
+    for word in paragraph.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && line_width(shape_line(font, face, longer, style, mut missing), style) > limit {
+            out.push(line.clone())
+            line = word.clone()
+        } else {
+            line = longer
+        }
+    }
+    out.push(line)
+    out
+}
+
+priv fn shape_line(font: Font, face: text.font.Face, line: str, style: TextStyle, mut missing: str) -> Vec<Glyph> {
+    let k = style.size / face.metrics().units_per_em.to_f32()
+    let gpos = table_of(face, b"GPOS")
+    let out: Vec<Glyph> = []
+    for c in line.chars() {
+        let code: u32 = c
+        let id = if face.glyph_id(code) is .Some(g) { g } else {
+            let shown = ""
+            std.text.push_char(mut shown, c)
+            if !missing.contains(shown) { missing.push(shown) }
+            text.font.GlyphId.NOTDEF
+        }
+        if style.kerning && out.len() > 0 {
+            let last = out.len() - 1
+            let left = out[last].id
+            let units = if font.kerning.lookups.is_empty() {
+                face.kern_advance(left, id).to_i32()
+            } else {
+                kern_pair(font.kerning, gpos, left.to_u32().to_u64(), id.to_u32().to_u64())
+            }
+            out[last].advance += units.to_f32() * k
+        }
+        let space = code == 32 || code == 160
+        let extra = (style.letter_spacing + (if space { style.word_spacing } else { 0.0 })) * style.size
+        out.push(Glyph { id, advance: face.advance_width(id).to_f32() * k + extra, space })
+    }
+    out
+}
+
+/// Sum of advances without the letter spacing that trails the last glyph.
+priv fn line_width(glyphs: [Glyph], style: TextStyle) -> f32 {
+    if glyphs.len() == 0 { return 0.0 }
+    let sum: f32 = -style.letter_spacing * style.size
+    for g in glyphs { sum += g.advance }
+    sum
+}
+
+priv struct Pen { path: Path, map: Transform }
+
+impl text.font.OutlineSink for Pen {
+    fn move_to(mut sink: Self, x: f32, y: f32) {
+        let p = sink.map.apply(Point.at(x, y))
+        sink.path.move_to(p.x, p.y)
+    }
+    fn line_to(mut sink: Self, x: f32, y: f32) {
+        let p = sink.map.apply(Point.at(x, y))
+        sink.path.line_to(p.x, p.y)
+    }
+    fn quad_to(mut sink: Self, cx: f32, cy: f32, x: f32, y: f32) {
+        let c = sink.map.apply(Point.at(cx, cy))
+        let p = sink.map.apply(Point.at(x, y))
+        sink.path.quad_to(c.x, c.y, p.x, p.y)
+    }
+    fn cubic_to(mut sink: Self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let a = sink.map.apply(Point.at(c1x, c1y))
+        let b = sink.map.apply(Point.at(c2x, c2y))
+        let p = sink.map.apply(Point.at(x, y))
+        sink.path.cubic_to(a.x, a.y, b.x, b.y, p.x, p.y)
+    }
+    fn close(mut sink: Self) { sink.path.close() }
+}
+
+priv fn draw_glyph(mut out: Path, face: text.font.Face, id: text.font.GlyphId, map: Transform) fails { Error } {
+    let pen = Pen { path: Path.new(), map }
+    let scratch = text.font.Scratch.new()
+    face.outline_into(id, mut scratch, mut pen) catch {
+        text.font.Error { .. } => fail Error.BadFont { file: "glyph ${id.to_u32()}" }
+    }
+    out.append(pen.path)
+}

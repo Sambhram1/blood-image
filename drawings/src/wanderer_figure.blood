@@ -1,0 +1,389 @@
+namespace drawings.wanderer
+
+/// The head leans a little into the wind.
+priv fn head_pose() -> visual.Transform { visual.Transform.turn_about(visual.Point.at(1210.0, 470.0), -3.5) }
+
+priv fn piece(mut g: visual.Scene, m: Stuff, d: str, light: u32, dark: u32, shade: f32, rim: f32) fails { visual.Error } {
+    let line = match m {
+        .Cloth => 5.4f32
+        .Knit => 5.0
+        .Metal => 3.4
+        .Skin => 3.8
+        _ => 4.2
+    }
+    form(mut g, visual.Path.svg(d)?, m, light, dark, shade, rim, line)
+}
+
+priv fn shape(mut g: visual.Scene, d: str, color: u32) fails { visual.Error } { g.fill(visual.Path.svg(d)?, visual.Paint.of(color)) }
+
+priv fn ink(mut g: visual.Scene, m: Stuff, d: str, width: f32) fails { visual.Error } { pen(mut g, visual.Path.svg(d)?, m.ink(), width) }
+
+fn figure(mut s: visual.Scene) fails { visual.Error } {
+    s.group(visual.Layer { name: "figure", bleeds: true, effects: [.DropShadow { dx: 10.0, dy: 4.0, sigma: 16.0, color: c(0x0A0820).faded(0.45) }] }) { mut g =>
+        scarf_tail(mut g, [(1130.0f32, 580.0f32), (1040.0, 606.0), (950.0, 632.0), (860.0, 628.0), (780.0, 640.0), (700.0, 628.0)], 30.0, 0x1F7F78, 0x0B3240, 7)
+        scarf_tail(mut g, [(1130.0f32, 545.0f32), (1030.0, 516.0), (930.0, 512.0), (830.0, 458.0), (740.0, 428.0), (660.0, 420.0), (574.0, 372.0)], 43.0, 0x3FB39C, 0x135A5E, 3)
+        katana(mut g)?
+        g.group(visual.Layer { name: "nape", bleeds: true, transform: head_pose() }) { mut h => back_hair(mut h)? }
+        clothes(mut g)?
+        belts(mut g)?
+        scarf_wrap(mut g)?
+        g.group(visual.Layer { name: "head", bleeds: true, transform: head_pose() }) { mut h =>
+            head(mut h)?
+            front_hair(mut h)?
+        }
+        hand(mut g)?
+        sleeve(mut g)?
+    }
+}
+
+/// Position on a smooth curve through `points`, `t` in 0..1, and its direction.
+priv fn along(points: [(f32, f32)], t: f32) -> (visual.Point, visual.Point) {
+    let last = points.len() - 1
+    let k = std.f32.clamp(t, 0.0, 0.9999) * last.to_f32()
+    let i = k.to_u64()
+    let u = k - i.to_f32()
+    let p1 = visual.Point.at(points[i].0, points[i].1)
+    let p2 = visual.Point.at(points[i + 1].0, points[i + 1].1)
+    let p0 = if i > 0 { visual.Point.at(points[i - 1].0, points[i - 1].1) } else { p1.scaled(2.0).sub(p2) }
+    let p3 = if i + 2 <= last { visual.Point.at(points[i + 2].0, points[i + 2].1) } else { p2.scaled(2.0).sub(p1) }
+    let a = p1.scaled(2.0)
+    let b = p2.sub(p0)
+    let e = p0.scaled(2.0).sub(p1.scaled(5.0)).add(p2.scaled(4.0)).sub(p3)
+    let f = p1.scaled(3.0).sub(p0).sub(p2.scaled(3.0)).add(p3)
+    (a.add(b.scaled(u)).add(e.scaled(u * u)).add(f.scaled(u * u * u)).scaled(0.5), unit_of(b.add(e.scaled(2.0 * u)).add(f.scaled(3.0 * u * u))))
+}
+
+/// A point on the scarf: `t` runs along it, `v` from -1 to 1 across it. Ripples travel with the wind.
+priv fn on_scarf(points: [(f32, f32)], half: f32, seed: u32, t: f32, v: f32) -> visual.Point {
+    let (p, d) = along(points, t)
+    let s = seed.to_f32()
+    let ripple = (t * 17.0 + v * 1.5 + s).sin() * 6.0 * t + (t * 39.0 + v * 2.4 + s * 2.0).sin() * 2.2 * t
+    let w = half * (0.86 + 0.20 * (t * 8.0 + s).sin() + 0.12 * t)
+    p.add(visual.Point.at(-d.y, d.x).scaled(v * w + ripple))
+}
+
+/// Cloth in the wind: a rippled band with folds that run along it, loose threads and a torn end.
+priv fn scarf_tail(mut g: visual.Scene, points: [(f32, f32)], half: f32, light: u32, dark: u32, seed: u32) {
+    let upper = [on_scarf(points, half, seed, i.to_f32() / 60.0 * 0.95, 1.0) for i in 0..61u32]
+    let edge = upper.clone()
+    // Torn end: the cloth stops at a different length on every few threads.
+    for i in 0..15u32 {
+        let v = 1.0 - (i.to_f32() + 0.5) / 7.5
+        let reach = if i % 2 == 0 { 0.965 + 0.035 * rnd(i, seed + 501) } else { 0.945 + 0.015 * rnd(i, seed + 502) }
+        edge.push(on_scarf(points, half, seed, reach, v))
+    }
+    for i in 0..61u32 { edge.push(on_scarf(points, half, seed, (60 - i).to_f32() / 60.0 * 0.95, -1.0)) }
+    for i in 0..90u32 {
+        // Fine threads stand off both edges and stream from the end.
+        let last = i < 34
+        let v = if last { rnd(i, seed + 511) * 2.0 - 1.0 } else if i % 2 == 0 { 0.98 } else { -0.98 }
+        let t = if last { 0.90 } else { 0.1 + 0.85 * rnd(i, seed + 512) }
+        let a = on_scarf(points, half, seed, t, v)
+        let (_, d) = along(points, t)
+        let long = if last { 34.0 + 46.0 * rnd(i, seed + 513) } else { 7.0 + 12.0 * rnd(i, seed + 514) }
+        let off = if last { (rnd(i, seed + 515) - 0.5) * 22.0 } else { v * (3.0 + 6.0 * rnd(i, seed + 516)) }
+        let b = a.add(d.scaled(long)).add(visual.Point.at(-d.y, d.x).scaled(off))
+        let m = a.lerp(b, 0.5).add(visual.Point.at(0.0, -4.0 + 8.0 * rnd(i, seed + 517)))
+        g.fill(blade(a.x, a.y, m.x, m.y, b.x, b.y, if last { 1.5 } else { 0.8 }), .Solid(c(light).mix(c(if v < 0.0 { 0xFFC070 } else { dark }), 0.45)))
+    }
+    let p = visual.Path.polygon(edge)
+    form(mut g, p, .Knit, light, dark, 9.0, 0.0, 4.6)
+    g.group(visual.Layer { name: "scarf folds", bleeds: true, clip: .Some(p) }) { mut h =>
+        // Ripples across the band turn it to and from the light.
+        for i in 0..11u32 {
+            let t = 0.06 + i.to_f32() * 0.088
+            let (a, b) = (on_scarf(points, half, seed, t, -1.1), on_scarf(points, half, seed, t + 0.075, 1.1))
+            let m = on_scarf(points, half, seed, t + 0.07, 0.0)
+            h.fill(blade(a.x, a.y, m.x, m.y, b.x, b.y, 15.0), .Solid(if i % 2 == 0 { c(0x062430).faded(0.10) } else { c(0xFFB27A).faded(0.08) }))
+        }
+        for i in 0..24u32 {
+            let v = -0.86 + 1.72 * rnd(i, seed + 521)
+            let from = rnd(i, seed + 522) * 0.6
+            let to = from + 0.18 + 0.3 * rnd(i, seed + 523)
+            let bend = (rnd(i, seed + 524) - 0.5) * 0.6
+            let (a, m, b) = (on_scarf(points, half, seed, from, v), on_scarf(points, half, seed, (from + to) / 2.0, v + bend), on_scarf(points, half, seed, to, v + bend * 0.6))
+            let w = 1.6 + 4.6 * rnd(i, seed + 525)
+            h.fill(blade(a.x, a.y, m.x, m.y, b.x, b.y, w), .Solid(c(0x062A38).faded(0.62)))
+            h.fill(blade(a.x, a.y - w, m.x, m.y - w, b.x, b.y - w, w * 0.42), .Solid(c(0xC4F2CE).faded(0.55)))
+        }
+        let top = visual.Path.polyline([on_scarf(points, half, seed, i.to_f32() / 60.0 * 0.95, -0.95) for i in 4..61u32])
+        h.stroke(top, .Solid(c(0xFFA040).faded(0.45)), visual.Stroke { width: 9.0 })
+        h.stroke(top, .Solid(c(0xFFD28A)), visual.Stroke { width: 3.4 })
+    }
+}
+
+priv fn katana(mut g: visual.Scene) fails { visual.Error } {
+    // Drawn upright with the guard at the origin, then leaned across the back.
+    g.group(visual.Layer { name: "katana", bleeds: true, transform: visual.Transform.turn(41.0).translate(1462.0, 486.0) }) { mut k =>
+        piece(mut k, .Leather, "M-17 8 L17 8 L17 900 L-17 900 z", 0x3A2E55, 0x14101F, 9.0, 4.0)?
+        piece(mut k, .Metal, "M-19 26 L19 26 L19 60 L-19 60 z", 0xE0A857, 0x6B4320, 8.0, 3.0)?
+        let grip = "M-14 -14 C-17 -80 -17 -150 -15 -226 L15 -226 C17 -150 17 -80 14 -14 z"
+        piece(mut k, .Cloth, grip, 0xCDBB9A, 0x6C5B58, 0.0, 0.0)?
+        k.group(visual.Layer { name: "wrap", bleeds: true, clip: .Some(visual.Path.svg(grip)?) }) { mut w =>
+            for i in 0..12u32 {
+                let y = -14.0 - i.to_f32() * 19.0
+                for side in [-1.0f32, 1.0] {
+                    w.stroke(visual.Path.line(-20.0 * side, y, 20.0 * side, y - 19.0), visual.Paint.of(0x151C28), visual.Stroke { width: 11.0 })
+                    w.stroke(visual.Path.line(-20.0 * side, y, 20.0 * side, y - 19.0), visual.Paint.of(0x2E3A66), visual.Stroke { width: 7.5 })
+                    w.stroke(visual.Path.line(-20.0 * side, y - 1.5, 20.0 * side, y - 20.5), .Solid(c(0x7F8CC4).faded(0.6)), visual.Stroke { width: 1.4 })
+                }
+            }
+        }
+        k.group(visual.Layer { name: "grip light", bleeds: true, clip: .Some(visual.Path.svg(grip)?) }) { mut w =>
+            w.fill_with(shifted(visual.Path.svg(grip)?, -9.0, 0.0), .Solid(c(0x0A0820).faded(0.5)), .EvenOdd, .Normal)
+            w.fill_with(shifted(visual.Path.svg(grip)?, 4.0, 0.0), .Solid(c(0xFFB74D).faded(0.85)), .EvenOdd, .Normal)
+        }
+        // Menuki: the brass ornament caught under the wrap.
+        piece(mut k, .Metal, "M-6 -104 C-10 -116 -4 -128 2 -138 C8 -128 10 -114 5 -102 C2 -98 -3 -98 -6 -104 z", 0xF7CB78, 0x6E4220, 3.0, 1.5)?
+        piece(mut k, .Metal, "M-18 -224 C-20 -246 -12 -256 0 -257 C12 -256 20 -246 18 -224 z", 0xF0BE6A, 0x7A4A20, 7.0, 3.0)?
+        piece(mut k, .Metal, "M-16 -12 L16 -12 L16 -26 L-16 -26 z", 0xF0BE6A, 0x7A4A20, 6.0, 3.0)?
+        piece(mut k, .Metal, "M-56 0 C-58 -12 -48 -14 -38 -11 C-26 -17 -12 -14 0 -15 C12 -14 26 -17 38 -11 C48 -14 58 -12 56 0 C58 12 48 14 38 11 C26 15 12 12 0 13 C-12 12 -26 15 -38 11 C-48 14 -58 12 -56 0 z", 0xF7CB78, 0x6E4220, 7.0, 3.5)?
+        for x in [-36.0f32, -19.0, 0.0, 19.0, 36.0] {
+            k.stroke(visual.Path.circle(x, 0.0, 6.0), visual.Paint.of(0x5A3416), visual.Stroke { width: 2.0 })
+            k.fill(visual.Path.circle(x - 1.0, -1.0, 2.0), visual.Paint.of(0xFFE9B4))
+        }
+        for x in [-28.0f32, -9.5, 9.5, 28.0] { pen(mut k, visual.Path.svg("M${x - 4.0} -8 C$x -2 $x 2 ${x + 4.0} 8")?, Stuff.Metal.ink(), 1.8) }
+        // Sageo: the cord tied round the scabbard.
+        for i in 0..5u32 {
+            let y = 72.0 + i.to_f32() * 8.0
+            k.stroke(visual.Path.line(-19.0, y, 19.0, y - 5.0), visual.Paint.of(0x1A0F16), visual.Stroke { width: 8.4, cap: .Round })
+            k.stroke(visual.Path.line(-19.0, y, 19.0, y - 5.0), visual.Paint.of(0x9A3A34), visual.Stroke { width: 5.4, cap: .Round })
+            k.stroke(visual.Path.line(-18.0, y - 1.4, 2.0, y - 4.0), visual.Paint.of(0xF0905A), visual.Stroke { width: 1.4, cap: .Round })
+        }
+    }
+}
+
+priv const SKULL: str = "M1078 300 C1070 180 1130 106 1216 104 C1312 102 1370 176 1362 270 C1362 320 1356 316 1346 350 L1306 330 L1270 236 L1190 214 L1096 226 z"
+
+priv fn back_hair(mut g: visual.Scene) fails { visual.Error } {
+    shape(mut g, "M1100 260 C1090 150 1160 106 1226 106 C1316 106 1372 180 1362 280 C1362 350 1350 410 1326 452 C1306 456 1284 446 1262 430 z", 0x10132E)?
+    let tiers = [((1290.0f32, 170.0f32), (1420.0f32, 270.0f32), (1366.0f32, 408.0f32), 34.0f32), ((1290.0, 230.0), (1398.0, 350.0), (1318.0, 492.0), 32.0), ((1310.0, 190.0), (1424.0, 330.0), (1340.0, 462.0), 30.0), ((1270.0, 260.0), (1356.0, 380.0), (1284.0, 498.0), 26.0), ((1262.0, 140.0), (1410.0, 190.0), (1386.0, 334.0), 36.0)]
+    let id: u32 = 0
+    for (a, m, b, w) in tiers {
+        lock(mut g, 40 + id, a, m, b, w, 0x2A3268, 0x0F1230, false)
+        id += 1
+    }
+}
+
+priv const FAR_COAT: str = "M1135 545 C1090 560 1050 568 1012 590 C1030 760 1006 940 976 1100 L1096 1100 C1104 960 1118 800 1156 690 C1152 630 1145 580 1135 545 z"
+
+priv const FAR_SLEEVE: str = "M1052 572 C1010 572 972 586 954 628 C934 690 930 750 916 812 C900 880 876 940 846 996 C842 1014 850 1030 866 1040 C920 1066 984 1066 1024 1046 C1034 980 1040 900 1048 830 C1064 760 1072 660 1052 572 z"
+
+priv const NEAR_COAT: str = "M1270 540 C1330 556 1400 566 1446 604 C1484 660 1506 760 1522 880 C1532 960 1537 1040 1532 1100 L1318 1100 C1326 950 1296 800 1236 690 C1248 640 1262 590 1270 540 z"
+
+priv fn clothes(mut g: visual.Scene) fails { visual.Error } {
+    let warm = c(0xC88A9A)
+    let night = c(0x08071C)
+    piece(mut g, .Cloth, "M1110 540 L1290 540 L1345 700 L1356 1100 L1050 1100 L1070 700 z", 0x3A3450, 0x15121F, 0.0, 0.0)?
+    // Creases pull from the strap towards the ribs and gather above the belt.
+    crease(mut g, [(1190.0f32, 640.0f32, 1184.0f32, 760.0f32, 1130.0f32, 860.0f32, 6.0f32), (1250.0, 700.0, 1262.0, 840.0, 1210.0, 960.0, 8.0), (1150.0, 700.0, 1140.0, 800.0, 1112.0, 880.0, 5.0), (1300.0, 880.0, 1262.0, 930.0, 1180.0, 966.0, 6.0), (1270.0, 940.0, 1240.0, 976.0, 1190.0, 990.0, 4.0), (1176.0, 890.0, 1170.0, 950.0, 1140.0, 990.0, 4.0), (1230.0, 640.0, 1226.0, 690.0, 1206.0, 730.0, 4.0)], c(0x05040C), c(0x8C7AA0))
+    ink(mut g, .Cloth, "M1192 600 C1188 760 1180 900 1180 1100", 3.0)?
+    piece(mut g, .Cloth, NEAR_COAT, 0x3B3A84, 0x15153A, 16.0, 0.0)?
+    piece(mut g, .Cloth, FAR_COAT, 0x34337A, 0x15153A, 10.0, 0.0)?
+    piece(mut g, .Cloth, "M1135 545 C1147 585 1154 635 1156 690 C1118 800 1104 960 1096 1100 L1058 1100 C1064 950 1080 800 1116 688 C1114 640 1108 590 1098 560 z", 0x575070, 0x232034, 6.0, 3.0)?
+    piece(mut g, .Cloth, "M1270 540 C1262 590 1248 640 1236 690 C1296 800 1326 950 1318 1100 L1360 1100 C1366 950 1336 800 1280 690 C1292 640 1302 590 1310 553 z", 0x464060, 0x1B1828, 6.0, 2.4)?
+    let thread = visual.Stroke { width: 2.0, dash: [9.0, 6.0], cap: .Round }
+    g.stroke(visual.Path.svg("M1106 566 C1116 600 1122 640 1124 690 C1088 800 1072 950 1066 1100")?, visual.Paint.of(0xC9954F), thread)
+    g.stroke(visual.Path.svg("M1302 560 C1294 600 1284 640 1272 690 C1328 800 1358 950 1352 1100")?, visual.Paint.of(0x9A7044), thread)
+    crease(mut g, [(1330.0f32, 640.0f32, 1392.0f32, 760.0f32, 1396.0f32, 900.0f32, 9.0f32), (1310.0, 660.0, 1350.0, 760.0, 1366.0, 880.0, 6.0), (1060.0, 860.0, 1044.0, 960.0, 1020.0, 1090.0, 8.0)], night, warm)
+    // Far arm: relaxed, the cloth breaking at the elbow and pooling at the cuff.
+    piece(mut g, .Cloth, FAR_SLEEVE, 0x4644A0, 0x191943, 15.0, 6.0)?
+    crease(mut g, [(1040.0f32, 610.0f32, 1016.0f32, 690.0f32, 976.0f32, 760.0f32, 9.0f32), (1052.0, 690.0, 1024.0, 770.0, 960.0, 810.0, 10.0), (1046.0, 770.0, 1000.0, 820.0, 936.0, 826.0, 9.0), (1040.0, 830.0, 990.0, 850.0, 930.0, 846.0, 6.0), (1030.0, 860.0, 1000.0, 950.0, 950.0, 1046.0, 11.0), (984.0, 860.0, 950.0, 950.0, 896.0, 1030.0, 9.0), (1036.0, 930.0, 1020.0, 990.0, 996.0, 1046.0, 7.0), (1000.0, 604.0, 976.0, 640.0, 968.0, 690.0, 6.0)], night, warm)
+    g.stroke(visual.Path.svg("M856 1010 C916 1044 980 1046 1022 1028")?, visual.Paint.of(0xC9954F), thread)
+    // Seam where the sleeve meets the shoulder.
+    ink(mut g, .Cloth, "M1052 572 C1070 640 1070 730 1052 810", 4.0)?
+}
+
+priv fn buckle(mut g: visual.Scene, x: f32, y: f32, turn: f32, w: f32, h: f32) {
+    let t = visual.Transform.turn(turn).translate(x, y)
+    let frame = visual.Path.rounded_rect(visual.Rect.new(-w / 2.0, -h / 2.0, w, h), 5.0).transformed(t)
+    g.stroke(frame, visual.Paint.of(0x2A1512), visual.Stroke { width: 12.0 })
+    g.stroke(frame, visual.Paint.linear(visual.Point.at(x - w / 2.0, y - h / 2.0), visual.Point.at(x + w / 2.0, y + h / 2.0), visual.stops([c(0xFFF0C0), c(0xD9984A), c(0x7A4A22), c(0xE8B468)])), visual.Stroke { width: 6.5 })
+    g.stroke(visual.Path.line(-w / 2.0, 0.0, w * 0.4, 0.0).transformed(t), visual.Paint.of(0xF3C880), visual.Stroke { width: 4.0, cap: .Round })
+}
+
+priv fn pouch(mut g: visual.Scene, x: f32, y: f32, w: f32, h: f32, turn: f32) fails { visual.Error } {
+    g.group(visual.Layer { name: "pouch", bleeds: true, transform: visual.Transform.scale_by(w / 100.0, h / 100.0).rotate(turn).translate(x, y) }) { mut k =>
+        piece(mut k, .Leather, "M2 10 C0 40 2 80 8 98 C40 104 70 104 94 98 C100 78 100 40 98 10 z", 0x9A6240, 0x3E2422, 10.0, 5.0)?
+        piece(mut k, .Leather, "M-3 2 C30 -4 70 -4 103 2 C104 26 100 44 92 52 C64 62 36 62 8 52 C0 40 -4 22 -3 2 z", 0xB47A4E, 0x4E2E28, 8.0, 5.0)?
+        k.stroke(visual.Path.svg("M8 10 C8 28 10 38 16 45 C40 52 62 52 84 45 C92 36 93 24 93 10")?, visual.Paint.of(0xE3B27C), visual.Stroke { width: 1.8, dash: [5.0, 4.0] })
+        k.fill(visual.Path.circle(50.0, 50.0, 8.0), visual.Paint.of(0x2A1512))
+        k.fill(visual.Path.circle(50.0, 50.0, 5.5), visual.Paint.of(0xF3C67C))
+    }
+}
+
+priv fn belts(mut g: visual.Scene) fails { visual.Error } {
+    let strap = "M1326 566 L1362 588 L1086 1022 L1050 1002 z"
+    piece(mut g, .Leather, strap, 0x9C6442, 0x452A26, 7.0, 4.0)?
+    g.stroke(visual.Path.svg("M1330 576 L1062 998 M1352 588 L1082 1012")?, visual.Paint.of(0xDDAA74), visual.Stroke { width: 1.8, dash: [7.0, 5.0] })
+    piece(mut g, .Leather, "M1068 1000 C1140 1016 1240 1016 1340 1000 L1342 1034 C1240 1050 1140 1050 1066 1034 z", 0x86543A, 0x35201F, 5.0, 0.0)?
+    buckle(mut g, 1288.0, 664.0, 122.0, 44.0, 50.0)
+    pouch(mut g, 1108.0, 852.0, 74.0, 78.0, 6.0)?
+    buckle(mut g, 1206.0, 1030.0, 0.0, 54.0, 48.0)
+    pouch(mut g, 1246.0, 1010.0, 78.0, 84.0, -2.0)?
+}
+
+/// One turn of the scarf with folds that wrap around the neck.
+priv fn turn_of_scarf(mut g: visual.Scene, d: str, y: f32, sag: f32, seed: u32, light: u32, dark: u32) fails { visual.Error } {
+    piece(mut g, .Knit, d, light, dark, 13.0, 5.0)?
+    g.group(visual.Layer { name: "turn", bleeds: true, clip: .Some(visual.Path.svg(d)?) }) { mut h =>
+        for i in 0..9u32 {
+            let v = (i.to_f32() + rnd(i, seed + 601)) / 9.0
+            let x0 = 1076.0 + 90.0 * rnd(i, seed + 602)
+            let x1 = x0 + 110.0 + 150.0 * rnd(i, seed + 603)
+            let y0 = y + v * 84.0
+            let w = 3.0 + 7.0 * rnd(i, seed + 604)
+            let tilt = -14.0 - 8.0 * rnd(i, seed + 605)
+            h.fill(blade(x0, y0, (x0 + x1) / 2.0, y0 + sag, x1, y0 + tilt, w), .Solid(c(0x052631).faded(0.62)))
+            h.fill(blade(x0, y0 - w, (x0 + x1) / 2.0, y0 + sag - w * 1.1, x1, y0 + tilt - w, w * 0.36), .Solid(c(0xB8EACB).faded(0.42)))
+        }
+    }
+}
+
+priv fn scarf_wrap(mut g: visual.Scene) fails { visual.Error } {
+    // Neck and the tunic's standing collar, then the scarf's turns from back to front.
+    piece(mut g, .Skin, "M1172 410 L1282 376 L1294 500 L1168 500 z", 0x9C5F62, 0x5C3450, 0.0, 0.0)?
+    piece(mut g, .Cloth, "M1168 462 C1204 466 1262 446 1300 412 L1312 520 L1160 520 z", 0x35304C, 0x14121F, 6.0, 0.0)?
+    turn_of_scarf(mut g, "M1096 520 C1130 470 1230 486 1330 446 C1372 452 1388 500 1372 548 C1340 590 1200 600 1096 560 z", 470.0, 26.0, 11, 0x23857C, 0x0B3A46)?
+    turn_of_scarf(mut g, "M1080 566 C1074 532 1092 512 1118 520 C1200 566 1310 556 1376 512 C1394 556 1372 604 1322 628 C1250 660 1150 652 1104 620 C1088 606 1082 588 1080 566 z", 534.0, 44.0, 23, 0x3BAA96, 0x0E4A54)?
+    turn_of_scarf(mut g, "M1072 534 C1066 492 1096 462 1142 466 C1206 478 1262 502 1338 474 C1364 494 1362 528 1330 552 C1260 592 1150 594 1100 570 C1082 560 1074 548 1072 534 z", 474.0, 40.0, 37, 0x4CC0A8, 0x12606A)?
+    for i in 0..40u32 {
+        let x = 1090.0 + 260.0 * rnd(i, 621)
+        let y = 466.0 + 14.0 * rnd(i, 622) + (if x > 1200.0 { 12.0f32 } else { 0.0 })
+        g.fill(blade(x, y, x - 4.0, y - 4.0, x - 9.0 - 6.0 * rnd(i, 623), y - 5.0 + 4.0 * rnd(i, 624), 0.7), .Solid(c(0xFFD08A).faded(0.7)))
+    }
+}
+
+priv const FACE: str = "M1092 250 C1086 296 1087 320 1095 338 C1089 352 1091 374 1100 392 C1108 420 1132 447 1156 461 C1172 467 1190 460 1206 448 C1240 426 1270 400 1284 364 L1300 240 C1290 180 1110 180 1092 250 z"
+
+priv fn head(mut g: visual.Scene) fails { visual.Error } {
+    piece(mut g, .Skin, "M1276 326 C1292 306 1320 314 1316 348 C1312 378 1296 396 1280 390 z", 0xF0A588, 0xB8606A, 4.0, 0.0)?
+    // Blood lights the thin ear from within.
+    g.fill_with(visual.Path.svg("M1276 326 C1292 306 1320 314 1316 348 C1312 378 1296 396 1280 390 z")?, visual.Paint.radial(visual.Point.at(1300.0, 344.0), 34.0, visual.stops([c(0xFF5A3A).faded(0.6), c(0xFF5A3A).faded(0.0)])), .NonZero, .Screen)
+    ink(mut g, .Skin, "M1290 334 C1302 326 1308 340 1302 354 C1298 362 1292 366 1288 372", 2.6)?
+    let face = visual.Path.svg(FACE)?
+    g.group(visual.Layer { name: "face", bleeds: true, clip: .Some(face.clone()) }) { mut h =>
+        h.fill(face, visual.Paint.across(visual.Rect.new(1086.0, 230.0, 214.0, 236.0), 100.0, visual.stops([c(0xFFDDB8), c(0xF8C29E), c(0xDF9C88)])))
+        let fringe = visual.Path.svg("M1080 230 L1310 230 L1310 384 C1292 374 1280 342 1268 310 C1256 326 1244 336 1230 340 C1230 322 1226 308 1216 296 C1206 334 1186 360 1160 378 C1168 348 1168 326 1160 304 C1150 322 1136 334 1120 340 C1122 322 1118 306 1112 294 L1086 332 z")?
+        let turned = visual.Path.svg("M1300 326 C1286 384 1246 420 1200 440 C1186 448 1172 456 1158 470 L1310 470 z")?
+        let nose = visual.Path.svg("M1159 366 C1157 382 1160 392 1168 397 L1150 399 C1146 390 1150 378 1159 366 z")?
+        // Light that entered the skin leaves again as a red fringe along every shadow.
+        h.group(visual.Layer { name: "scatter", bleeds: true, opacity: 0.55, effects: [.Blur { sigma: 5.0 }] }) { mut b =>
+            for p in [fringe.clone(), turned.clone(), nose.clone()] { b.stroke(p, visual.Paint.of(0xF0563C), visual.Stroke { width: 9.0 }) }
+            b.fill(visual.Path.ellipse(1224.0, 384.0, 26.0, 9.0), .Solid(c(0xF0563C).faded(0.55)))
+            b.fill(visual.Path.ellipse(1112.0, 382.0, 14.0, 8.0), .Solid(c(0xF0563C).faded(0.55)))
+        }
+        for p in [fringe.clone(), turned.clone(), nose] { h.fill(p, .Solid(c(0xB86C78).faded(0.74))) }
+        // Third step: under the hair and at the jaw.
+        h.fill(fringe.transformed(visual.Transform.move_by(3.0, -22.0)), .Solid(c(0x6E3558).faded(0.42)))
+        h.fill(turned.transformed(visual.Transform.move_by(15.0, 9.0)), .Solid(c(0x6E3558).faded(0.45)))
+        h.fill_with(shifted(face, -2.6, -1.0), .Solid(c(0x7F9AE0).faded(0.45)), .EvenOdd, .Normal)
+        h.fill_with(shifted(face, 13.0, 1.0), .Solid(c(0xFFB74D).faded(0.24)), .EvenOdd, .Normal)
+        h.fill_with(shifted(face, 5.0, 1.0), .Solid(c(0xFFF0CC)), .EvenOdd, .Normal)
+        h.fill(visual.Path.ellipse(1149.0, 384.0, 2.6, 3.8), .Solid(c(0xFFF6E0).faded(0.9)))
+    }
+    pen(mut g, face, Stuff.Skin.ink(), 4.4)
+    eye(mut g, "M1188 343 C1200 331 1228 330 1246 337 C1244 350 1235 361 1221 362 C1205 362 1194 354 1188 343 z", 1213.0, 344.0, 15.0, 19.0)?
+    shape(mut g, "M1176 345 C1187 325 1214 316 1238 321 C1252 323 1262 328 1276 334 C1264 337 1254 340 1248 339 C1232 332 1204 333 1190 346 z", 0x1A0D18)?
+    ink(mut g, .Skin, "M1200 364 C1216 368 1234 363 1245 350", 3.0)?
+    ink(mut g, .Skin, "M1194 316 C1210 308 1232 308 1250 315", 2.4)?
+    eye(mut g, "M1104 345 C1111 333 1132 331 1147 343 C1146 353 1138 361 1125 361 C1112 361 1106 354 1104 345 z", 1122.0, 345.0, 12.0, 18.0)?
+    shape(mut g, "M1096 347 C1100 329 1128 319 1156 345 C1136 333 1117 335 1106 348 z", 0x1A0D18)?
+    ink(mut g, .Skin, "M1112 363 C1122 366 1134 364 1142 357", 2.6)?
+    shape(mut g, "M1172 330 C1194 306 1230 294 1270 300 C1236 303 1206 314 1180 337 z", 0x171A3A)?
+    shape(mut g, "M1097 309 C1116 303 1140 312 1157 335 C1138 321 1118 316 1097 317 z", 0x171A3A)?
+    ink(mut g, .Skin, "M1168 330 C1165 334 1164 339 1165 344", 1.8)?
+    ink(mut g, .Skin, "M1150 370 C1146 383 1141 390 1145 395 C1148 398 1152 398 1157 397", 3.2)?
+    ink(mut g, .Skin, "M1137 425 C1148 424 1164 424 1186 421", 4.0)?
+    ink(mut g, .Skin, "M1152 436 C1160 438 1166 437 1172 435", 2.4)?
+    g.group(visual.Layer { name: "plaster", bleeds: true, transform: visual.Transform.turn(-16.0).translate(1246.0, 390.0) }) { mut k =>
+        let strip = visual.Path.rounded_rect(visual.Rect.new(-25.0, -9.0, 50.0, 18.0), 8.0)
+        k.fill(strip.transformed(visual.Transform.move_by(2.0, 3.0)), .Solid(c(0x7A2E3A).faded(0.45)))
+        form(mut k, strip, .Skin, 0xF6E6CC, 0xC9A58E, 2.4, 0.0, 2.6)
+        k.fill(visual.Path.rect(visual.Rect.new(-9.0, -8.0, 18.0, 16.0)), .Solid(c(0xC7A17F).faded(0.7)))
+        for x in [-19.0f32, -14.0, 14.0, 19.0] { for y in [-3.5f32, 3.5] { k.fill(visual.Path.circle(x, y, 1.1), visual.Paint.of(0x9A7058)) } }
+    }
+}
+
+priv fn eye(mut g: visual.Scene, white: str, x: f32, y: f32, rx: f32, ry: f32) fails { visual.Error } {
+    let p = visual.Path.svg(white)?
+    g.fill(p, visual.Paint.of(0xF6EBE6))
+    g.group(visual.Layer { name: "iris", clip: .Some(p) }) { mut h =>
+        h.fill(visual.Path.ellipse(x, y, rx + 1.6, ry + 1.6), visual.Paint.of(0x3A1A12))
+        h.fill(visual.Path.ellipse(x, y, rx, ry), visual.Paint.across(visual.Rect.new(x - rx, y - ry, rx * 2.0, ry * 2.0), 180.0, visual.stops([c(0x6E2F10), c(0xC9701A), c(0xFFB52E), c(0xFFE88A)])))
+        for i in 0..18u32 {
+            let (sn, cs) = (i.to_f32() * 0.34906585).sin_cos()
+            h.stroke(visual.Path.line(x + cs * rx * 0.5, y + sn * ry * 0.5, x + cs * rx * 0.9, y + sn * ry * 0.9), .Solid(c(0x7A3A0C).faded(0.45)), visual.Stroke { width: 1.0 })
+        }
+        h.fill(visual.Path.ellipse(x, y - 1.0, rx * 0.4, ry * 0.46), visual.Paint.of(0x1A0A0C))
+        // Shadow of the upper lid.
+        h.fill(visual.Path.rect(visual.Rect.new(x - 50.0, y - 30.0, 100.0, 19.0)), .Solid(c(0x3A1C3A).faded(0.5)))
+        h.fill(visual.Path.ellipse(x - rx * 0.42, y - ry * 0.36, rx * 0.28, ry * 0.22), visual.Paint.of(0xFFFFFF))
+        h.fill(visual.Path.circle(x + rx * 0.42, y + ry * 0.4, rx * 0.13), .Solid(c(0xFFFFFF).faded(0.9)))
+    }
+}
+
+/// Three tiers: a dark cap, big locks that fall over it, and stray hairs. All lean left with the wind.
+priv fn front_hair(mut g: visual.Scene) fails { visual.Error } {
+    let cap = visual.Path.svg(SKULL)?
+    g.fill(cap, visual.Paint.of(0x171B40))
+    // (root, middle, tip, half width); painted back to front.
+    let locks = [((1270.0f32, 128.0f32), (1398.0f32, 220.0f32), (1338.0f32, 402.0f32), 34.0f32), ((1262.0, 130.0), (1352.0, 230.0), (1314.0, 392.0), 28.0), ((1226.0, 128.0), (1096.0, 170.0), (1064.0, 290.0), 26.0), ((1222.0, 126.0), (1076.0, 210.0), (1080.0, 362.0), 25.0), ((1240.0, 124.0), (1286.0, 220.0), (1262.0, 330.0), 24.0), ((1230.0, 124.0), (1112.0, 200.0), (1106.0, 330.0), 24.0), ((1256.0, 126.0), (1316.0, 220.0), (1290.0, 384.0), 25.0), ((1236.0, 122.0), (1210.0, 210.0), (1198.0, 312.0), 23.0), ((1232.0, 122.0), (1146.0, 200.0), (1130.0, 316.0), 23.0), ((1246.0, 122.0), (1252.0, 214.0), (1226.0, 326.0), 23.0), ((1238.0, 120.0), (1192.0, 216.0), (1154.0, 368.0), 24.0), ((1250.0, 130.0), (1160.0, 92.0), (1008.0, 214.0), 25.0), ((1262.0, 134.0), (1160.0, 84.0), (1024.0, 142.0), 25.0), ((1290.0, 140.0), (1200.0, 72.0), (1086.0, 72.0), 26.0), ((1318.0, 160.0), (1270.0, 70.0), (1166.0, 48.0), 26.0), ((1344.0, 200.0), (1340.0, 100.0), (1240.0, 66.0), 26.0)]
+    let id: u32 = 0
+    for (a, m, b, w) in locks {
+        lock(mut g, id, a, m, b, w, 0x3A4486, 0x11152F, b.0 < 1110.0 || b.1 < 100.0)
+        id += 1
+    }
+    for i in 0..26u32 {
+        // Flyaways leave the crown and stream with the wind.
+        let x = 1090.0 + 250.0 * rnd(i, 701)
+        let y = 74.0 + 30.0 * rnd(i, 702) + (x - 1200.0).abs() * 0.42
+        let long = 46.0 + 70.0 * rnd(i, 703)
+        let up = -18.0 + 40.0 * rnd(i, 704)
+        g.fill(blade(x, y, x - long * 0.5, y - 16.0 - 10.0 * rnd(i, 705), x - long, y + up, 0.8), .Solid(if i % 5 == 0 { c(0xFFB74D).faded(0.85) } else { c(0x2A3370) }))
+    }
+}
+
+/// The near hand holds the strap. Its frame has y along the strap and x towards the elbow.
+priv fn hand(mut g: visual.Scene) fails { visual.Error } {
+    g.group(visual.Layer { name: "hand", bleeds: true, transform: visual.Transform.turn(33.0).translate(1206.0, 786.0) }) { mut k =>
+        let wrist = "M54 -33 C84 -30 100 -34 124 -38 C150 -42 170 -44 190 -46 L190 50 C150 46 110 42 84 36 C74 36 62 36 54 34 z"
+        let back = "M-2 -44 C14 -54 40 -52 60 -42 C76 -34 80 -14 78 4 C78 24 72 38 58 44 C38 54 14 52 -2 46 z"
+        piece(mut k, .Knit, wrist, 0xD2BDA2, 0x6E5A66, 9.0, 0.0)?
+        piece(mut k, .Knit, back, 0xE2CDAE, 0x7A6470, 10.0, 3.0)?
+        k.group(visual.Layer { name: "wraps", bleeds: true, clip: .Some(visual.Path.svg("$wrist $back")?) }) { mut w =>
+            // Overlapping turns of bandage: each has a shadow under its edge.
+            for i in 0..9u32 {
+                let x = 6.0 + i.to_f32() * 17.0
+                let lean = 7.0 * (rnd(i, 711) - 0.3)
+                let d = "M${x + lean} -56 C${x + 14.0} -18 ${x + 13.0} 18 ${x - lean} 56"
+                w.stroke(visual.Path.svg(d)?.transformed(visual.Transform.move_by(3.0, 0.0)), .Solid(c(0x3A2430).faded(0.35)), visual.Stroke { width: 6.0 })
+                ink(mut w, .Leather, d, 3.0)?
+                w.stroke(visual.Path.svg(d)?.transformed(visual.Transform.move_by(-2.6, 0.0)), .Solid(c(0xFFF0D0).faded(0.6)), visual.Stroke { width: 1.4 })
+            }
+        }
+        // Fingers from index to little: each a knuckle, a bent joint and a tip under the strap.
+        for (y, long, turn) in [(-37.0f32, 34.0f32, 5.0f32), (-13.0, 41.0, 2.0), (12.0, 40.0, -2.0), (35.0, 33.0, -6.0)] {
+            k.group(visual.Layer { name: "finger", bleeds: true, transform: visual.Transform.turn(turn).translate(6.0, y) }) { mut f =>
+                let o = -long
+                piece(mut f, .Skin, "M10 -11 C2 -15 -8 -14 -14 -11 C-22 -14 ${o + 6.0} -14 $o -9 C${o - 7.0} -4 ${o - 7.0} 6 $o 10 C${o + 8.0} 13 -22 12 -14 11 C-6 14 4 14 10 11 z", 0xFFD5B0, 0xCB8478, 4.0, 2.4)?
+                f.fill_with(visual.Path.ellipse(-2.0, -2.0, 8.0, 6.0), visual.Paint.radial(visual.Point.at(-2.0, -3.0), 9.0, visual.stops([c(0xFFE8C8).faded(0.8), c(0xFFE8C8).faded(0.0)])), .NonZero, .Normal)
+                f.fill(visual.Path.ellipse(o + 6.0, 1.0, 8.0, 7.0), visual.Paint.radial(visual.Point.at(o + 4.0, 0.0), 9.0, visual.stops([c(0xF0604A).faded(0.35), c(0xF0604A).faded(0.0)])))
+                ink(mut f, .Skin, "M-15 -7 C-18 -3 -18 3 -15 7", 2.2)?
+                ink(mut f, .Skin, "M-11 -5 C-13 -2 -13 2 -11 5", 1.4)?
+            }
+        }
+        piece(mut k, .Skin, "M28 -42 C18 -52 12 -62 0 -72 C-8 -82 -20 -88 -28 -84 C-36 -78 -32 -68 -24 -62 C-14 -54 -10 -44 -4 -36 C6 -32 20 -34 28 -42 z", 0xFBC8A2, 0xBE7A70, 4.0, 2.6)?
+        ink(mut k, .Skin, "M-10 -66 C-6 -68 -2 -68 1 -66", 2.0)?
+        shape(mut k, "M-29 -81 C-24 -84 -18 -82 -15 -77 C-18 -73 -24 -72 -28 -74 C-31 -77 -31 -79 -29 -81 z", 0xFFE4CC)?
+    }
+}
+
+priv fn sleeve(mut g: visual.Scene) fails { visual.Error } {
+    piece(mut g, .Cloth, "M1340 786 C1290 850 1256 920 1254 992 C1300 1010 1350 960 1376 900 C1390 860 1380 810 1340 786 z", 0x201C40, 0x0B0918, 0.0, 0.0)?
+    piece(mut g, .Cloth, "M1366 570 C1450 572 1510 626 1534 734 C1562 850 1590 960 1568 1056 C1480 1084 1350 1052 1262 1000 C1306 990 1356 920 1366 846 C1370 816 1358 796 1344 786 C1366 794 1386 792 1398 780 C1384 720 1362 650 1366 570 z", 0x42408E, 0x131334, 20.0, 4.5)?
+    g.stroke(visual.Path.svg("M1286 1000 C1336 976 1376 914 1384 846 C1386 822 1380 806 1370 797")?, visual.Paint.of(0xC9954F), visual.Stroke { width: 2.2, dash: [9.0, 6.0], cap: .Round })
+    // Tension fans out from the bent elbow; the hem hangs in long folds.
+    crease(mut g, [(1398.0f32, 780.0f32, 1452.0f32, 816.0f32, 1540.0f32, 820.0f32, 9.0f32), (1400.0, 792.0, 1450.0, 856.0, 1548.0, 890.0, 11.0), (1400.0, 806.0, 1432.0, 900.0, 1532.0, 960.0, 11.0), (1396.0, 840.0, 1410.0, 940.0, 1480.0, 1050.0, 12.0), (1398.0, 772.0, 1450.0, 772.0, 1516.0, 738.0, 8.0), (1392.0, 750.0, 1420.0, 720.0, 1480.0, 690.0, 7.0), (1384.0, 900.0, 1376.0, 970.0, 1398.0, 1050.0, 8.0), (1356.0, 950.0, 1340.0, 990.0, 1340.0, 1034.0, 6.0), (1500.0, 920.0, 1530.0, 980.0, 1534.0, 1056.0, 8.0), (1384.0, 600.0, 1392.0, 650.0, 1388.0, 700.0, 5.0)], c(0x07061A), c(0x9A90D8))
+    ink(mut g, .Cloth, "M1366 570 C1362 650 1384 720 1398 780", 4.6)?
+}

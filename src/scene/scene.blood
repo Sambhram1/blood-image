@@ -1,0 +1,133 @@
+namespace visual
+
+/// How a group is composited once its contents are drawn. `Layer {}` changes nothing.
+///
+/// Order: contents, `effects` in list order, `clip`, `mask`, then `opacity` and `blend`.
+@derive(Eq, Show)
+pub struct Layer {
+    /// Appears in diagnostics.
+    pub name: str = ""
+    pub transform: Transform = Transform {}
+    pub opacity: f32 = 1.0
+    pub blend: Blend = .Normal
+    pub effects: Vec<Effect> = []
+    /// Keeps only what is inside, in the group's own coordinates.
+    pub clip: Option<Path> = .None
+    /// Multiplies the group's alpha by the paint's alpha: fade with a gradient to transparent.
+    pub mask: Option<Paint> = .None
+    /// The contents run off the canvas on purpose, so `inspect` does not report it.
+    pub bleeds: bool = false
+}
+
+/// The retained drawing. Renderers read it; nothing in it refers to pixels or to a device.
+pub enum Node {
+    Shape { path: Path, paint: Paint, rule: FillRule, blend: Blend }
+    /// `label` and `bounds` describe the text for diagnostics; `path` holds its outlines.
+    Text { label: str, path: Path, paint: Paint }
+    Picture { picture: Canvas, frame: Rect }
+    /// Replaces what is behind `path` with a blurred copy of it: frosted glass.
+    Backdrop { path: Path, sigma: f32 }
+    Group { layer: Layer, children: Vec<Node> }
+}
+
+/// A drawing and the fonts it uses. Later calls draw on top of earlier ones.
+pub struct Scene {
+    priv width: u32
+    priv height: u32
+    priv fonts: Fonts
+    priv nodes: Vec<Node>
+    priv issues: Vec<Issue>
+}
+
+/// A transparent scene. Pass `visual.Fonts.new()` when it has no text.
+pub fn Scene.new(width: u32, height: u32, move fonts: Fonts) -> Scene fails { Error } {
+    check_size(width, height)?
+    Scene { width, height, fonts, nodes: [], issues: [] }
+}
+
+/// The whole scene as a rectangle, for backgrounds and layout.
+pub fn Scene.frame(s: Scene) -> Rect { Rect.new(0.0, 0.0, s.width.to_f32(), s.height.to_f32()) }
+
+pub fn Scene.fonts(s: Scene) -> view Fonts from { s } { s.fonts }
+
+pub fn Scene.background(mut s: Scene, paint: Paint) { s.fill(Path.rect(s.frame()), paint) }
+
+pub fn Scene.fill(mut s: Scene, path: Path, paint: Paint) { s.fill_with(path, paint, .NonZero, .Normal) }
+
+pub fn Scene.fill_with(mut s: Scene, path: Path, paint: Paint, rule: FillRule, blend: Blend) {
+    s.nodes.push(.Shape { path: path.clone(), paint: paint.clone(), rule, blend })
+}
+
+pub fn Scene.stroke(mut s: Scene, path: Path, paint: Paint, style: Stroke) { s.fill(path.stroked(style), paint) }
+
+/// Draws text with its first baseline at `y`. `x` is the left edge, middle or right edge,
+/// following `style.align`. Lines break only at `\n`.
+pub fn Scene.text(mut s: Scene, content: str, x: f32, y: f32, style: TextStyle, paint: Paint) -> TextBlock fails { Error } {
+    let block = s.fonts.layout(content, style, .None)?
+    s.place_text(content, block, x, y, paint)
+    block
+}
+
+/// Wraps text to `area`, starting at its top. Text that does not fit is still drawn, and
+/// `inspect` reports it as an overflow.
+pub fn Scene.text_box(mut s: Scene, content: str, area: Rect, style: TextStyle, paint: Paint) -> TextBlock fails { Error } {
+    let block = s.fonts.layout(content, style, .Some(area.w))?
+    let x = match style.align {
+        .Left => area.x
+        .Center => area.x + area.w / 2.0
+        .Right => area.right()
+    }
+    if block.width > area.w + 0.5 || block.height > area.h + 0.5 {
+        s.issues.push(Issue {
+            severity: .Error
+            kind: .TextOverflow
+            subject: shorten(content)
+            detail: "needs ${block.width.round().to_u32()} x ${block.height.round().to_u32()}, has ${area.w.round().to_u32()} x ${area.h.round().to_u32()}"
+        })
+    }
+    s.place_text(content, block, x, area.y + block.ascent, paint)
+    block
+}
+
+/// Sets one line of text along a path, `offset` from where `style.align` would put it.
+pub fn Scene.text_on_path(mut s: Scene, content: str, path: Path, offset: f32, style: TextStyle, paint: Paint) fails { Error } {
+    let (outline, dropped) = layout_on_path(s.fonts, content, style, path, offset)?
+    if dropped > 0 {
+        s.issues.push(Issue { severity: .Error, kind: .TextOverflow, subject: shorten(content), detail: "$dropped characters do not fit on the path" })
+    }
+    s.nodes.push(.Text { label: shorten(content), path: outline, paint: paint.clone() })
+}
+
+priv fn Scene.place_text(mut s: Scene, content: str, block: TextBlock, x: f32, y: f32, paint: Paint) {
+    if !block.missing.is_empty() {
+        s.issues.push(Issue { severity: .Error, kind: .MissingGlyph, subject: shorten(content), detail: "the font has no glyph for: ${block.missing}" })
+    }
+    s.nodes.push(.Text { label: shorten(content), path: block.outline.transformed(Transform.move_by(x, y)), paint: paint.clone() })
+}
+
+/// Draws a picture stretched to `frame`. Clip a group to round its corners.
+pub fn Scene.picture(mut s: Scene, picture: Canvas, frame: Rect) {
+    s.nodes.push(.Picture { picture: Canvas { width: picture.width, height: picture.height, px: picture.px.clone() }, frame })
+}
+
+/// Blurs what is already drawn behind `path`. Inside a group that needs its own layer, only
+/// that group's earlier contents are visible to it.
+pub fn Scene.backdrop_blur(mut s: Scene, path: Path, sigma: f32) {
+    s.nodes.push(.Backdrop { path: path.clone(), sigma })
+}
+
+/// Collects what `body` draws into one group. Groups nest, and their transforms multiply.
+/// `@inline` is what lets `body` use `?`: Blood forwards a closure's failures only when inlined.
+@inline
+pub fn Scene.group(mut s: Scene, move layer: Layer, body: (mut Scene) -> () from { body } fails E) fails E {
+    let outer = std.mem.replace(mut s.nodes, [])
+    body(mut s)?
+    let children = std.mem.replace(mut s.nodes, move outer)
+    s.nodes.push(.Group { layer, children })
+}
+
+priv fn shorten(text: str) -> str {
+    let line = text.replace("\n", " ")
+    if line.len() <= 48 { return line }
+    "${line[0..line.floor_char_boundary(45)]}..."
+}

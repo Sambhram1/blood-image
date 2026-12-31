@@ -1,0 +1,132 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f32, pub y: f32 }
+
+pub fn Point.at(x: f32, y: f32) -> Point { Point { x, y } }
+
+pub fn Point.add(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+
+pub fn Point.sub(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y } }
+
+pub fn Point.scaled(a: Point, k: f32) -> Point { Point { x: a.x * k, y: a.y * k } }
+
+pub fn Point.length(a: Point) -> f32 { (a.x * a.x + a.y * a.y).sqrt() }
+
+pub fn Point.lerp(a: Point, b: Point, t: f32) -> Point { a.add(b.sub(a).scaled(t)) }
+
+priv fn cross(a: Point, b: Point) -> f32 { a.x * b.y - a.y * b.x }
+
+priv fn dot(a: Point, b: Point) -> f32 { a.x * b.x + a.y * b.y }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn Rect.new(x: f32, y: f32, w: f32, h: f32) -> Rect { Rect { x, y, w, h } }
+
+pub fn Rect.right(r: Rect) -> f32 { r.x + r.w }
+
+pub fn Rect.bottom(r: Rect) -> f32 { r.y + r.h }
+
+pub fn Rect.center(r: Rect) -> Point { Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 } }
+
+pub fn Rect.contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+}
+
+/// Whether the two rectangles share any area.
+pub fn Rect.overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    let x = std.f32.min(a.x, b.x)
+    let y = std.f32.min(a.y, b.y)
+    Rect { x, y, w: std.f32.max(a.right(), b.right()) - x, h: std.f32.max(a.bottom(), b.bottom()) - y }
+}
+
+/// A 2D affine map: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`. `Transform {}` is the identity.
+///
+/// Chained steps apply in reading order: `Transform.move_by(9.0, 0.0).rotate(45.0)` moves,
+/// then rotates about the origin. Angles are degrees, clockwise on screen.
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+}
+
+pub fn Transform.move_by(x: f32, y: f32) -> Transform { Transform { e: x, f: y } }
+
+pub fn Transform.scale_by(x: f32, y: f32) -> Transform { Transform { a: x, d: y } }
+
+pub fn Transform.turn(degrees: f32) -> Transform {
+    let (s, c) = radians(degrees).sin_cos()
+    Transform { a: c, b: s, c: -s, d: c }
+}
+
+/// A rotation that leaves `center` where it is.
+pub fn Transform.turn_about(center: Point, degrees: f32) -> Transform {
+    Transform.move_by(-center.x, -center.y).rotate(degrees).translate(center.x, center.y)
+}
+
+/// `t` first, then `next`.
+pub fn Transform.then(t: Transform, next: Transform) -> Transform {
+    Transform {
+        a: next.a * t.a + next.c * t.b
+        b: next.b * t.a + next.d * t.b
+        c: next.a * t.c + next.c * t.d
+        d: next.b * t.c + next.d * t.d
+        e: next.a * t.e + next.c * t.f + next.e
+        f: next.b * t.e + next.d * t.f + next.f
+    }
+}
+
+pub fn Transform.translate(t: Transform, x: f32, y: f32) -> Transform { t.then(Transform.move_by(x, y)) }
+
+pub fn Transform.scale(t: Transform, x: f32, y: f32) -> Transform { t.then(Transform.scale_by(x, y)) }
+
+pub fn Transform.rotate(t: Transform, degrees: f32) -> Transform { t.then(Transform.turn(degrees)) }
+
+pub fn Transform.skew(t: Transform, x_degrees: f32, y_degrees: f32) -> Transform {
+    t.then(Transform { b: radians(y_degrees).tan(), c: radians(x_degrees).tan() })
+}
+
+pub fn Transform.apply(t: Transform, p: Point) -> Point {
+    Point { x: t.a * p.x + t.c * p.y + t.e, y: t.b * p.x + t.d * p.y + t.f }
+}
+
+/// `.None` when the map collapses the plane, which also means shapes under it have no area.
+pub fn Transform.inverse(t: Transform) -> Option<Transform> {
+    let det = t.a * t.d - t.b * t.c
+    if det.abs() < 1e-12 { return .None }
+    .Some(Transform {
+        a: t.d / det
+        b: -t.b / det
+        c: -t.c / det
+        d: t.a / det
+        e: (t.c * t.f - t.d * t.e) / det
+        f: (t.b * t.e - t.a * t.f) / det
+    })
+}
+
+/// The factor by which lengths grow on average: how pixel-sized settings follow a transform.
+pub fn Transform.mean_scale(t: Transform) -> f32 { (t.a * t.d - t.b * t.c).abs().sqrt() }
+
+/// The smallest upright rectangle around the transformed `r`.
+pub fn Transform.bounds_of(t: Transform, r: Rect) -> Rect {
+    let p = t.apply(Point.at(r.x, r.y))
+    let box = Rect.new(p.x, p.y, 0.0, 0.0)
+    for q in [Point.at(r.right(), r.y), Point.at(r.x, r.bottom()), Point.at(r.right(), r.bottom())] {
+        let m = t.apply(q)
+        box = box.union(Rect.new(m.x, m.y, 0.0, 0.0))
+    }
+    box
+}
+
+const PI: f32 = 3.1415927
+
+priv fn radians(degrees: f32) -> f32 { degrees * PI / 180.0 }

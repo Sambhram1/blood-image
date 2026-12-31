@@ -1,0 +1,241 @@
+namespace drawings.wanderer
+
+/// What a surface is made of. It sets the ink colour, the grain and how shadows are tinted.
+@derive(Copy, Eq)
+enum Stuff { Skin, Hair, Cloth, Knit, Leather, Metal }
+
+fn Stuff.ink(m: Stuff) -> visual.Color {
+    match m {
+        .Skin => c(0x3A1C16)
+        .Hair => c(0x12162B)
+        .Cloth => c(0x151C28)
+        .Knit => c(0x0F2A33)
+        .Leather => c(0x2A1512)
+        .Metal => c(0x35200F)
+    }
+}
+
+/// Unit vector from the figure to the sun.
+priv const SUNWARD: visual.Point = visual.Point { x: -0.93, y: 0.36 }
+
+/// One smooth run of a contour between two corners.
+struct Run { points: Vec<visual.Point>, closed: bool, outward: f32 }
+
+priv fn unit_of(p: visual.Point) -> visual.Point { p.scaled(1.0 / std.f32.max(p.length(), 1e-4)) }
+
+/// Points along a path, close enough together to vary a line's width from one to the next.
+priv fn traced(p: visual.Path) -> Vec<Vec<visual.Point>> {
+    let out: Vec<Vec<visual.Point>> = []
+    let now: Vec<visual.Point> = []
+    let start = visual.Point.at(0.0, 0.0)
+    let at = start
+    for s in p.segments() {
+        match s {
+            .Move(q) => {
+                if now.len() > 1 { out.push(now.clone()) }
+                now = [q]
+                start = q
+                at = q
+            }
+            .Line(q) => {
+                let n = std.f32.clamp(q.sub(at).length() / 7.0, 1.0, 90.0).ceil().to_u32()
+                for i in 1..n + 1 { now.push(at.lerp(q, i.to_f32() / n.to_f32())) }
+                at = q
+            }
+            .Quad(a, q) => {
+                for i in 1..17u32 {
+                    let t = i.to_f32() / 16.0
+                    now.push(at.lerp(a, t).lerp(a.lerp(q, t), t))
+                }
+                at = q
+            }
+            .Cubic(a, b, q) => {
+                for i in 1..23u32 {
+                    let t = i.to_f32() / 22.0
+                    let m = a.lerp(b, t)
+                    now.push(at.lerp(a, t).lerp(m, t).lerp(m.lerp(b.lerp(q, t), t), t))
+                }
+                at = q
+            }
+            .Close => {
+                if at.sub(start).length() > 0.5 {
+                    let n = std.f32.clamp(start.sub(at).length() / 7.0, 1.0, 90.0).ceil().to_u32()
+                    for i in 1..n + 1 { now.push(at.lerp(start, i.to_f32() / n.to_f32())) }
+                }
+                at = start
+            }
+        }
+    }
+    if now.len() > 1 { out.push(now) }
+    out
+}
+
+/// Splits contours at corners, because a pen lifts there and each stroke tapers on its own.
+priv fn runs(p: visual.Path) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for line in traced(p) {
+        let area: f32 = 0.0
+        for i in 0..line.len() {
+            let a = line[i]
+            let b = line[(i + 1) % line.len()]
+            area += a.x * b.y - b.x * a.y
+        }
+        let outward = if area >= 0.0 { 1.0f32 } else { -1.0 }
+        let closed = line[0].sub(line[line.len() - 1]).length() < 0.6
+        let now: Vec<visual.Point> = [line[0]]
+        let cuts: u32 = 0
+        for i in 1..line.len() {
+            now.push(line[i])
+            if i + 1 < line.len() {
+                let a = unit_of(line[i].sub(line[i - 1]))
+                let b = unit_of(line[i + 1].sub(line[i]))
+                if a.x * b.x + a.y * b.y < 0.75 {
+                    out.push(Run { points: now.clone(), closed: false, outward })
+                    now = [line[i]]
+                    cuts += 1
+                }
+            }
+        }
+        out.push(Run { points: now, closed: closed && cuts == 0, outward })
+    }
+    out
+}
+
+/// Draws a path as a pen would: pointed at the ends, heavier in bends and on the shaded side,
+/// thin and here and there broken where the sun hits the edge.
+priv fn pen(mut g: visual.Scene, p: visual.Path, color: visual.Color, width: f32) {
+    for r in runs(p) {
+        let n = r.points.len()
+        if n < 2 { continue }
+        let left: Vec<visual.Point> = []
+        let right: Vec<visual.Point> = []
+        for i in 0..n {
+            let a = r.points[if i > 0 { i - 1 } else { 0 }]
+            let b = r.points[if i + 1 < n { i + 1 } else { i }]
+            let q = r.points[i]
+            let d = unit_of(b.sub(a))
+            let out = visual.Point.at(d.y * r.outward, -d.x * r.outward)
+            let t = i.to_f32() / (n - 1).to_f32()
+            let taper = if r.closed { 1.0f32 } else { 0.22 + 0.78 * std.f32.max((t * std.f32.PI).sin(), 0.0).sqrt() }
+            let turn = unit_of(q.sub(a)).sub(unit_of(b.sub(q))).length()
+            let lit = std.f32.max(out.x * SUNWARD.x + out.y * SUNWARD.y, 0.0)
+            let wobble = visual.Texture { kind: .Simplex, scale: 46.0, seed: 9 }.value(q.x, q.y, 1.0)
+            let gap = if lit > 0.6 && wobble < 0.36 { 0.25f32 } else { 1.0 }
+            let w = width * 0.5 * taper * (1.12 - 0.66 * lit) * (1.0 + std.f32.min(turn * 2.2, 0.7)) * (0.78 + 0.44 * wobble) * gap
+            left.push(visual.Point.at(q.x + d.y * w, q.y - d.x * w))
+            right.push(visual.Point.at(q.x - d.y * w, q.y + d.x * w))
+        }
+        for i in 0..n { left.push(right[n - 1 - i]) }
+        g.fill(visual.Path.polygon(left), .Solid(color))
+    }
+}
+
+priv fn shifted(p: visual.Path, dx: f32, dy: f32) -> visual.Path {
+    let around = visual.Path.rect(visual.Rect.new(-1200.0, -1200.0, 4400.0, 3600.0))
+    around.append(p.transformed(visual.Transform.move_by(dx, dy)))
+    around
+}
+
+/// A shaded piece: local colour, diffuse light, two shadow steps, cool light from the sky, a golden
+/// edge towards the sun, the material's grain, then the ink line.
+priv fn form(mut g: visual.Scene, p: visual.Path, m: Stuff, light: u32, dark: u32, shade: f32, rim: f32, line: f32) {
+    let r = p.bounds() ?? visual.Rect.new(0.0, 0.0, 1.0, 1.0)
+    let deep = if m == .Skin { c(0x7A2E3A) } else { c(0x0B0A2A) }
+    g.group(visual.Layer { name: "form", bleeds: true, clip: .Some(p.clone()) }) { mut h =>
+        h.fill(p, visual.Paint.across(r, 108.0, visual.stops([c(light), c(light).mix(c(dark), 0.5), c(dark)])).mixed_in(.Oklab))
+        h.fill_with(p, visual.Paint.radial(visual.Point.at(r.x + r.w * 0.12, r.y + r.h * 0.22), std.f32.max(r.w, r.h) * 0.7, visual.stops([c(0xFF9E5A).faded(0.17), c(0xFF9E5A).faded(0.0)])), .NonZero, .Screen)
+        grain(mut h, p, r, m)
+        if shade > 0.0 {
+            h.fill_with(shifted(p, -shade * 1.5, -shade * 0.6), .Solid(deep.faded(0.26)), .EvenOdd, .Normal)
+            h.fill_with(shifted(p, -shade * 0.6, -shade * 0.3), .Solid(deep.faded(0.40)), .EvenOdd, .Normal)
+            h.fill_with(shifted(p, -2.2, -0.8), .Solid(c(0x6F8CD8).faded(0.42)), .EvenOdd, .Normal)
+        }
+        if rim > 0.0 {
+            h.fill_with(shifted(p, rim * 3.0, rim * 0.5), .Solid(c(0xFF8A3C).faded(0.20)), .EvenOdd, .Screen)
+            h.fill_with(shifted(p, rim * 1.7, rim * 0.35), .Solid(c(0xFFA040).faded(0.38)), .EvenOdd, .Normal)
+            h.fill_with(shifted(p, rim * 0.8, rim * 0.2), .Solid(c(0xFFD28A)), .EvenOdd, .Normal)
+        }
+    }
+    pen(mut g, p, m.ink(), line)
+}
+
+priv fn grain(mut h: visual.Scene, p: visual.Path, r: visual.Rect, m: Stuff) {
+    let grey = visual.stops([visual.Color.gray(0.12), visual.Color.gray(0.5), visual.Color.gray(0.88)])
+    match m {
+        .Cloth => {
+            h.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Fabric, scale: 2.3, seed: 2 }, visual.stops([visual.Color.gray(0.2).faded(0.16), visual.Color.gray(0.8).faded(0.16)])), .NonZero, .SoftLight)
+            h.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Fbm, scale: 90.0, seed: 6 }, visual.stops([c(0x10104A).faded(0.5), c(0x808080).faded(0.0), c(0xFFB0A0).faded(0.4)])), .NonZero, .SoftLight)
+        }
+        .Knit => {
+            h.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Fabric, scale: 5.0, seed: 4 }, visual.stops([visual.Color.gray(0.1).faded(0.5), visual.Color.gray(0.9).faded(0.5)])), .NonZero, .SoftLight)
+            h.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Grain, seed: 4 }, visual.stops([visual.Color.gray(0.0).faded(0.3), visual.Color.gray(1.0).faded(0.3)])), .NonZero, .SoftLight)
+        }
+        .Leather => { h.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Stone, scale: 34.0, seed: 7 }, visual.stops([visual.Color.gray(0.15).faded(0.45), visual.Color.gray(0.5).faded(0.2), visual.Color.gray(0.85).faded(0.4)])), .NonZero, .SoftLight) }
+        .Metal => {
+            // Light smeared across the turning direction, then scratches and tarnish.
+            h.fill_with(p, visual.Paint.across(r, 90.0, visual.stops([c(0xFFF2C8).faded(0.0), c(0xFFF2C8).faded(0.75), c(0xFFF2C8).faded(0.0), c(0x402010).faded(0.5), c(0xFFE0A0).faded(0.35), c(0x402010).faded(0.2)])), .NonZero, .SoftLight)
+            h.fill_with(p, visual.Paint.textured(visual.Texture { kind: .Metal, scale: 22.0, seed: 3, contrast: 1.7 }, grey), .NonZero, .SoftLight)
+        }
+        _ => {}
+    }
+}
+
+/// A crease in cloth: a soft hollow, its dark core, and the lit ridge beside it.
+priv fn crease(mut g: visual.Scene, list: [(f32, f32, f32, f32, f32, f32, f32)], hollow: visual.Color, ridge: visual.Color) {
+    for (ax, ay, mx, my, bx, by, w) in list {
+        for (dx, dy, k, color) in [(3.0f32, 2.0f32, 1.9f32, hollow.faded(0.35)), (0.0, 0.0, 1.0, hollow.faded(0.85)), (-w * 0.75 - 1.0, -w * 0.2, 0.42, ridge.faded(0.75))] {
+            g.fill(blade(ax + dx, ay + dy, mx + dx, my + dy, bx + dx, by + dy, w * k), .Solid(color))
+        }
+    }
+}
+
+/// A shape pointed at both ends, `w` wide in the middle.
+priv fn blade(ax: f32, ay: f32, mx: f32, my: f32, bx: f32, by: f32, w: f32) -> visual.Path {
+    let d = unit_of(visual.Point.at(bx - ax, by - ay)).scaled(w)
+    let p = visual.Path.new()
+    p.move_to(ax, ay)
+    p.quad_to(mx - d.y, my + d.x, bx, by)
+    p.quad_to(mx + d.y, my - d.x, ax, ay)
+    p.close()
+    p
+}
+
+/// The slice of a lock between two offsets across it, from -1 to 1.
+priv fn strand(a: visual.Point, m: visual.Point, b: visual.Point, n: visual.Point, w: f32, from: f32, to: f32) -> visual.Path {
+    let p = visual.Path.new()
+    let (f0, f1) = (a.add(n.scaled(w * from * 0.3)), a.add(n.scaled(w * to * 0.3)))
+    let (e0, e1) = (m.add(n.scaled(w * from)), m.add(n.scaled(w * to)))
+    p.move_to(f0.x, f0.y)
+    p.quad_to(e0.x, e0.y, b.x, b.y)
+    p.quad_to(e1.x, e1.y, f1.x, f1.y)
+    p.close()
+    p
+}
+
+/// A lock of hair from `root` through `mid` to `tip`, with its own strands, sheen and sunlit edge.
+priv fn lock(mut g: visual.Scene, id: u32, root: (f32, f32), mid: (f32, f32), tip: (f32, f32), w: f32, light: u32, dark: u32, sunny: bool) {
+    let a = visual.Point.at(root.0, root.1)
+    let m = visual.Point.at(mid.0, mid.1)
+    let b = visual.Point.at(tip.0, tip.1)
+    let d = unit_of(b.sub(a))
+    let n = visual.Point.at(-d.y, d.x)
+    // `n` turns to the sunny side, so that the sheen and edge are placed on the right side.
+    if n.x * SUNWARD.x + n.y * SUNWARD.y < 0.0 { n = n.scaled(-1.0) }
+    let whole = strand(a, m, b, n, w, -1.0, 1.0)
+    g.fill(whole, visual.Paint.linear(a, b, visual.stops([c(dark), c(light), c(light).mix(c(dark), 0.35), c(dark)])))
+    g.fill(strand(a, m, b, n, w, -1.0, -0.35), .Solid(c(0x080A22).faded(0.5)))
+    for i in 0..5u32 {
+        let k = -0.8 + 1.6 * rnd(id * 9 + i, 201)
+        let thin = 0.05 + 0.09 * rnd(id * 9 + i, 202)
+        g.fill(strand(a, m, b, n, w, k, k + thin), .Solid(if i % 2 == 0 { c(0x0A0D28).faded(0.65) } else { c(0x6F86CC).faded(0.5) }))
+    }
+    // Sheen sits in the middle of the lock and fades to both ends.
+    let glow = visual.stops([c(0xBFD0FF).faded(0.0), c(0xBFD0FF).faded(0.0), c(0xCFDCFF).faded(0.75), c(0xBFD0FF).faded(0.0), c(0xBFD0FF).faded(0.0)])
+    g.fill(strand(a, m, b, n, w, 0.1, 0.42), visual.Paint.linear(a, b, glow))
+    // Only locks on the outside of the head see the sun.
+    if sunny {
+        g.fill(strand(a, m, b, n, w, 0.62, 1.0), .Solid(c(0xFF9A4A).faded(0.35)))
+        g.fill(strand(a, m, b, n, w, 0.82, 1.0), .Solid(c(0xFFC670)))
+    }
+    pen(mut g, whole, Stuff.Hair.ink(), 3.6)
+}

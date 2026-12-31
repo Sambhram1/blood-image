@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [".", "photon", "scenes", "examples", "studio", "drawings", "mcp-server"]
+}

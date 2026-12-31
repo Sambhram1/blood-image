@@ -1,0 +1,10 @@
+Package {
+    name: "visual"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "text.font", source: .Blood }
+        Dep { name: "noise", source: .Blood }
+    ]
+}

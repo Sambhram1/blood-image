@@ -1,0 +1,106 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub enum TextureKind {
+    Perlin, Simplex, Fbm, Turbulence, Ridged
+    /// Flat-coloured cells, their borders, and rounded cell shading.
+    Voronoi, Cracks, Cells
+    Marble, Wood, Stone, Metal, Fabric, Paper, Grain, Organic
+}
+
+/// A seeded mathematical pattern. `scale` is the size of its main feature in local units;
+/// `contrast` above 1 pushes values away from the middle.
+@derive(Copy, Eq, Show)
+pub struct Texture {
+    pub kind: TextureKind
+    pub scale: f32 = 100.0
+    pub seed: u32 = 1
+    pub contrast: f32 = 1.0
+}
+
+/// The pattern at a point, in `0.0..=1.0`. `pixel` is the size of one device pixel there.
+pub fn Texture.value(t: Texture, x: f32, y: f32, pixel: f32) -> f32 {
+    let n = noise.Noise { seed: t.seed }
+    let s = std.f32.max(t.scale, 1e-3)
+    let u = x / s
+    let v = y / s
+    let raw = match t.kind {
+        .Perlin => signed01(n.perlin2(u, v).value * 1.4)
+        .Simplex => signed01(n.simplex2(u, v).value)
+        .Fbm => signed01(fbm(n, u, v, 6) * 1.6)
+        .Turbulence => n.fractal2(u, v, noise.Fractal { kind: .Turbulence }).value * 1.6
+        .Ridged => n.fractal2(u, v, noise.Fractal { kind: .Ridged }).value
+        .Voronoi => {
+            // The nearest site's offset is constant in direction across a cell; hashing its position colours it.
+            let c = nearest_site(t.seed, u, v)
+            hash01(c.0.to_u32(), c.1.to_u32(), t.seed ^ 0x5bd1)
+        }
+        .Cracks => std.f32.min(n.worley2(u, v).f2_minus_f1.value * 4.0, 1.0)
+        .Cells => 1.0 - n.worley2(u, v).f1.value
+        .Marble => {
+            let bend = fbm(n, u * 0.8, v * 0.8, 6) * 5.0
+            let vein = ((u * 0.9 + v * 0.55 + bend) * PI).sin().abs()
+            let cloud = signed01(fbm(n, u * 0.6 + 9.2, v * 0.6 - 4.1, 4) * 1.6)
+            vein.pow(0.35) * 0.8 + cloud * 0.2
+        }
+        .Wood => {
+            let ring = v * 5.0 + fbm(n, u * 0.35, v * 1.3, 3) * 3.0
+            let saw = ring - ring.floor()
+            let fiber = n.perlin2(u * 4.0, v * 90.0).value
+            saw * saw * 0.55 + 0.3 + fiber * 0.18
+        }
+        .Stone => signed01(fbm(n, u, v, 7) * 1.4) * 0.65 + (1.0 - n.worley2(u * 3.0, v * 3.0).f1.value) * 0.2 + n.perlin2(u * 40.0, v * 40.0).value * 0.12 + 0.07
+        // Long horizontal streaks at several widths: brushed sheet metal.
+        .Metal => 0.5 + n.perlin2(u * 0.6, v * 60.0).value * 0.35 + n.perlin2(u * 2.0 + 7.0, v * 170.0).value * 0.3 + n.perlin2(u * 0.2, v * 3.0).value * 0.2
+        .Fabric => {
+            // Over-under weave: each thread is a rounded ridge, lifted on alternate crossings.
+            let cx = u * 10.0
+            let cy = v * 10.0
+            let warp = ((cx - cx.floor()) * PI).sin()
+            let weft = ((cy - cy.floor()) * PI).sin()
+            let over = (cx.floor() + cy.floor()).abs() % 2.0 < 0.5
+            let thread = if over { warp * (0.6 + 0.4 * weft) } else { weft * (0.6 + 0.4 * warp) * 0.86 }
+            thread * 0.8 + 0.1 + n.perlin2(u * 45.0, v * 45.0).value * 0.18
+        }
+        .Paper => 0.5 + fbm(n, x / 2.6, y / 2.6, 3) * 0.55 + n.perlin2(x / 34.0, y / 9.0).value * 0.14 + n.perlin2(u, v).value * 0.12
+        .Grain => {
+            let px = (x / pixel).floor().to_i32().to_u32()
+            let py = (y / pixel).floor().to_i32().to_u32()
+            // The mean of two uniform values clusters around the middle, like film grain.
+            (hash01(px, py, t.seed) + hash01(px, py, t.seed ^ 0x9E37)) / 2.0
+        }
+        .Organic => {
+            let w = n.warp2(u, v, 1.2, 1.0).point
+            signed01((fbm(n, w.x, w.y, 4) * 9.0).sin())
+        }
+    }
+    unit((raw - 0.5) * t.contrast + 0.5)
+}
+
+priv fn signed01(v: f32) -> f32 { v * 0.5 + 0.5 }
+
+priv fn fbm(n: noise.Noise, x: f32, y: f32, octaves: u32) -> f32 {
+    n.fractal2(x, y, noise.Fractal { octaves }).value
+}
+
+/// Integer cell of the closest jittered site; offset keeps coordinates positive before hashing.
+priv fn nearest_site(seed: u32, u: f32, v: f32) -> (f32, f32) {
+    let best: (f32, f32) = (0.0, 0.0)
+    let best_d: f32 = 1e9
+    for j in 0..5u32 {
+        for i in 0..5u32 {
+            let cx = u.floor() + i.to_f32() - 2.0
+            let cy = v.floor() + j.to_f32() - 2.0
+            let kx = cx.to_i32().to_u32()
+            let ky = cy.to_i32().to_u32()
+            let dx = cx + hash01(kx, ky, seed) - u
+            let dy = cy + hash01(kx, ky, seed ^ 0x77) - v
+            let d = dx * dx + dy * dy
+            if d < best_d {
+                best_d = d
+                best = (cx + 32768.0, cy + 32768.0)
+            }
+        }
+    }
+    best
+}

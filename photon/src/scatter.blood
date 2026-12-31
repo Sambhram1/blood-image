@@ -1,0 +1,472 @@
+namespace photon
+
+/// The place where a ray met a surface. `n` faces the viewer; `flat` is the true surface side,
+/// also facing the viewer. `front` tells whether the viewer is outside.
+@derive(Copy)
+struct Spot { p: V3, n: V3, flat: V3, front: bool, material: u32, panel: u32, fiber: f32, across: f32 = 0.0, thin: bool }
+
+priv fn spot_at(w: World, h: Hit, o: V3, d: V3) -> Spot {
+    let triangles = w.tris.len().to_u32()
+    let p = o.add(d.scaled(h.t))
+    let solids = triangles + w.balls.len().to_u32()
+    if h.prim >= solids {
+        // A hair has a direction, not a side: `n` holds the direction.
+        let s = w.hairs[(h.prim - solids).to_u64()]
+        let along = s.ab.unit()
+        let radius = s.ra + (s.rb - s.ra) * h.u
+        let (_, z) = hair_frame(along, d)
+        let across = -p.sub(s.a.add(s.ab.scaled(h.u))).dot(z) / radius
+        return Spot { p, n: along, flat: V3 {}, front: true, material: 0, panel: NOT_A_PANEL, fiber: radius, across, thin: false }
+    }
+    let out = V3 {}
+    let n = V3 {}
+    let material: u32 = 0
+    let panel = NOT_A_PANEL
+    if h.prim < triangles {
+        let t = w.tris[h.prim.to_u64()]
+        let s = w.shades[h.prim.to_u64()]
+        // The point from the corners is far more exact than the one from the ray.
+        p = t.a.add(t.e1.scaled(h.u)).add(t.e2.scaled(h.v))
+        out = t.e1.cross(t.e2).unit()
+        n = s.na.scaled(1.0 - h.u - h.v).add(s.nb.scaled(h.u)).add(s.nc.scaled(h.v)).unit()
+        material = s.material
+        panel = s.panel
+    } else {
+        let s = w.balls[(h.prim - triangles).to_u64()]
+        out = p.sub(s.center).unit()
+        p = s.center.add(out.scaled(s.radius))
+        n = out
+        material = s.material
+    }
+    let front = d.dot(out) < 0.0
+    let flat = if front { out } else { out.scaled(-1.0) }
+    if !front { n = n.scaled(-1.0) }
+    // Near a silhouette the smooth normal can point away from the viewer.
+    if n.dot(d) >= 0.0 { n = flat }
+    Spot { p, n, flat, front, material, panel, fiber: 0.0, thin: w.materials[material.to_u64()].thin > 0.0 }
+}
+
+/// Moves a ray's start off the surface, by more for larger coordinates.
+@inline
+priv fn lifted(p: V3, n: V3, d: V3) -> V3 {
+    let size = std.f32.max(p.x.abs(), std.f32.max(p.y.abs(), std.f32.max(p.z.abs(), 1.0)))
+    p.add(n.scaled(if d.dot(n) >= 0.0 { size * 2e-5 } else { size * -2e-5 }))
+}
+
+/// Where a ray towards `to` starts: just off a surface, or past the hair it leaves.
+fn Spot.leave(s: Spot, to: V3) -> V3 { if s.fiber > 0.0 { s.p.add(to.scaled(s.fiber * 2.5)) } else { lifted(s.p, s.flat, to) } }
+
+/// Whether `to` leads away from the solid side. Hair and thin sheets have none.
+fn Spot.open_to(s: Spot, to: V3) -> bool { s.fiber > 0.0 || s.thin || to.dot(s.flat) > 0.0 }
+
+/// Tilts `s.n` by the slope of fine noise.
+priv fn bumped(m: Material, s: Spot, d: V3) -> V3 {
+    let q = s.p.scaled(1.0 / m.bump_scale)
+    let g = noise.Noise { seed: 71 }.fractal3(q.x, q.y, q.z, BUMP_NOISE).gradient
+    let slope = v3(g.x, g.y, g.z)
+    let n = s.n.sub(slope.sub(s.n.scaled(slope.dot(s.n))).scaled(m.bump)).unit()
+    if n.dot(d) < 0.0 { n } else { s.n }
+}
+
+/// A material at one point, seen from one direction: three layers and how often to sample each.
+struct Finish {
+    n: V3, x: V3, y: V3, out: V3
+    /// Scattered colour, and reflected colour at normal incidence.
+    body: V3, shine: V3
+    /// Colour of light passing through glass.
+    tint: V3
+    /// Hair: `x` is its direction and `strand` tells what it does with light.
+    fiber: bool
+    thin: f32
+    /// GGX width; 0 is a perfect mirror.
+    alpha: f32
+    /// Gives back the light that bounces between facets more than once (Turquin 2019).
+    boost: V3
+    coat: f32
+    glass: f32
+    ior: f32
+    pick_shine: f32
+    pick_coat: f32
+    strand: Strand = Strand {}
+}
+
+/// Below this roughness, a highlight is treated as a mirror image.
+priv const MIRROR: f32 = 0.055
+
+priv fn finish_at(w: World, m: Material, s: Spot, d: V3) -> Finish {
+    let n = if m.bump > 0.0 { bumped(m, s, d) } else { s.n }
+    let (x, y) = frame_of(n)
+    let c = surface_color(w, m.base, s.p)
+    let rough = m.roughness
+    if m.smudges > 0.0 { rough = std.f32.clamp(rough + m.smudges * noise.Noise { seed: 39 }.fractal3(s.p.x * 2.3, s.p.y * 2.3, s.p.z * 2.3, noise.Fractal {}).value, 0.0, 1.0) }
+    let r = (m.ior - 1.0) / (m.ior + 1.0)
+    let shine = v3(r * r, r * r, r * r).lerp(c, m.metallic)
+    let alpha = if rough < MIRROR { 0.0 } else { rough * rough }
+    let white = v3(1.0, 1.0, 1.0)
+    let boost = white
+    let total = fresnel(shine, -d.dot(n))
+    if alpha > 0.0 {
+        let (kept, edge) = kept_share(w.kept, alpha, -d.dot(n))
+        boost = white.add(shine.scaled(1.0 / kept - 1.0))
+        total = if m.ior <= 1.0 && m.metallic == 0.0 { V3 {} } else { shine.scaled(kept - edge).add(v3(edge, edge, edge)).mul(boost) }
+    }
+    // Only light that the shine does not reflect reaches the colour below it.
+    let body = c.scaled(1.0 - m.metallic).mul(white.sub(total))
+    let f = Finish { n, x, y, out: d.scaled(-1.0), body, tint: c, shine, fiber: false, thin: m.thin, alpha, boost, coat: m.coat, glass: m.transmission, ior: m.ior, pick_shine: 0.0, pick_coat: 0.0 }
+    let facing = std.f32.max(f.out.dot(n), 0.0)
+    let bright = fresnel(shine, facing).luma()
+    f.pick_shine = if bright <= 0.0 { 0.0 } else if body.luma() <= 0.0 { 1.0 } else { std.f32.clamp(bright / (bright + body.luma()), 0.15, 0.9) }
+    f.pick_coat = if m.coat > 0.0 { std.f32.clamp(m.coat * fresnel1(0.04, facing) * 2.0, 0.1, 0.7) } else { 0.0 }
+    f
+}
+
+/// Even white scattering, for light that leaves skin.
+fn chalk(n: V3) -> Finish {
+    let (x, y) = frame_of(n)
+    Finish { n, x, y, out: n, body: v3(1.0, 1.0, 1.0), shine: V3 {}, tint: v3(1.0, 1.0, 1.0), fiber: false, thin: 0.0, alpha: 0.0, boost: V3 {}, coat: 0.0, glass: 0.0, ior: 1.0, pick_shine: 0.0, pick_coat: 0.0 }
+}
+
+/// Hair as a clear, coloured fibre (Marschner 2003, in the form of Chiang 2016): light glances off
+/// it, passes through it, bounces inside once, or more often. `across` is where the ray met it,
+/// -1 to 1. `color` is what a thick coat of such hair returns of white light, bounces included.
+priv fn finish_hair(along: V3, d: V3, across: f32, color: V3) -> Finish {
+    let (y, z) = hair_frame(along, d)
+    let f = Finish { n: z, x: along, y, out: d.scaled(-1.0), body: V3 {}, shine: V3 {}, tint: color, fiber: true, thin: 0.0, alpha: 0.0, boost: V3 {}, coat: 0.0, glass: 0.0, ior: 1.0, pick_shine: 0.0, pick_coat: 0.0, strand: Strand.of(-d.dot(along), across, color) }
+    f
+}
+
+/// `y` faces the viewer across the hair, `z` completes the frame.
+priv fn hair_frame(along: V3, d: V3) -> (V3, V3) {
+    let side = along.cross(d)
+    if side.length() < 1e-5 { return frame_of(along) }
+    let z = side.unit().scaled(-1.0)
+    (z.cross(along), z)
+}
+
+/// Roughness along and around the hair, and the tilt of its scales in radians.
+priv const HAIR_LONG: f32 = 0.3
+
+priv const HAIR_ROUND: f32 = 0.35
+
+priv const SCALE_TILT: f32 = 0.035
+
+priv const HAIR_IOR: f32 = 1.55
+
+/// What one hair does with light from one direction. The four ways are: off the surface, through,
+/// once around inside, and all the rest, which leaves in every direction around the hair.
+@derive(Copy)
+struct Strand { sin_out: f32 = 0.0, cos_out: f32 = 1.0, turn: [f32; 4] = [0.0; 4], share: [V3; 4] = [V3 {}; 4], pick: [f32; 4] = [0.0; 4], width: f32 = 1.0 }
+
+fn Strand.of(sine: f32, across: f32, color: V3) -> Strand {
+    let s = std.f32.clamp(sine, -0.9999, 0.9999)
+    let c = (1.0 - s * s).sqrt()
+    let h = std.f32.clamp(across, -0.9999, 0.9999)
+    let cos_h = (1.0 - h * h).sqrt()
+    let inner = s / HAIR_IOR
+    let bent = (HAIR_IOR * HAIR_IOR - s * s).sqrt() / c
+    let sin_t = h / bent
+    let path = 2.0 * (1.0 - sin_t * sin_t).sqrt() / (1.0 - inner * inner).sqrt()
+    let left = v3((-hair_absorb(color.x) * path).exp(), (-hair_absorb(color.y) * path).exp(), (-hair_absorb(color.z) * path).exp())
+    let f = fresnel_glass(c * cos_h, 1.0 / HAIR_IOR)
+    let through = left.scaled((1.0 - f) * (1.0 - f))
+    let once = through.mul(left).scaled(f)
+    let rest = v3(once.x * f * left.x / (1.0 - f * left.x), once.y * f * left.y / (1.0 - f * left.y), once.z * f * left.z / (1.0 - f * left.z))
+    let share = [v3(f, f, f), through, once, rest]
+    let total = share[0].luma() + share[1].luma() + share[2].luma() + share[3].luma()
+    let (g, t) = (h.asin(), sin_t.asin())
+    let b = HAIR_ROUND
+    Strand {
+        sin_out: s, cos_out: c, share
+        turn: [-2.0 * g, 2.0 * t - 2.0 * g + std.f32.PI, 4.0 * t - 2.0 * g + std.f32.TAU, 0.0]
+        pick: [share[0].luma() / total, share[1].luma() / total, share[2].luma() / total, share[3].luma() / total]
+        width: (std.f32.PI / 8.0).sqrt() * (0.265 * b + 1.194 * b * b)
+    }
+}
+
+/// Absorption that gives a coat of hair this colour (Chiang 2016, equation 9).
+priv fn hair_absorb(c: f32) -> f32 {
+    let b = HAIR_ROUND
+    let v = std.f32.clamp(c, 0.001, 0.999).ln() / (5.969 - 0.215 * b + 2.532 * b * b - 10.73 * b * b * b + 5.574 * b * b * b * b + 0.245 * b * b * b * b * b)
+    v * v
+}
+
+/// Spread along the hair of way `i`: passing through sharpens it, bouncing widens it.
+@inline
+priv fn long_spread(i: u64) -> f32 {
+    let b = 0.726 * HAIR_LONG + 0.812 * HAIR_LONG * HAIR_LONG
+    b * b * (if i == 0 { 1.0f32 } else if i == 1 { 0.25 } else { 4.0 })
+}
+
+/// The viewer's angle along the hair, shifted by the tilt of the scales for way `i`.
+priv fn Strand.tilted(s: Strand, i: u64) -> (f32, f32) {
+    let k = if i == 0 { 2.0 * SCALE_TILT } else if i == 1 { -SCALE_TILT } else if i == 2 { -4.0 * SCALE_TILT } else { 0.0f32 }
+    let (a, b) = k.sin_cos()
+    (s.sin_out * b - s.cos_out * a, (s.cos_out * b + s.sin_out * a).abs())
+}
+
+/// The share of light per angle along the hair (d'Eon 2011). Its integral is exactly 1.
+priv fn along_lobe(sin_in: f32, cos_in: f32, sin_out: f32, cos_out: f32, v: f32) -> f32 {
+    let a = cos_in * cos_out / v
+    let b = sin_in * sin_out / v
+    if v <= 0.1 { return (log_bessel(a) - b - 1.0 / v + 0.6931472 + (0.5 / v).ln()).exp() }
+    let k = 1.0 / v
+    (log_bessel(a) - b).exp() * k / ((k).exp() - (-k).exp())
+}
+
+/// Logarithm of the modified Bessel function I0.
+priv fn log_bessel(x: f32) -> f32 {
+    if x > 12.0 { return x + 0.5 * (-1.8378771 + (1.0 / x).ln() + 1.0 / (8.0 * x)) }
+    let sum: f32 = 1.0
+    let term: f32 = 1.0
+    let q = x * x * 0.25
+    for i in 1..18u32 {
+        term *= q / (i * i).to_f32()
+        sum += term
+    }
+    sum.ln()
+}
+
+/// A bell curve around the hair, cut off at half a turn either way.
+priv fn around_lobe(angle: f32, width: f32) -> f32 {
+    let x = angle - (angle / std.f32.TAU + 0.5).floor() * std.f32.TAU
+    let e = (-x.abs() / width).exp()
+    e / (width * (1.0 + e) * (1.0 + e)) / (1.0 - 2.0 / (1.0 + (std.f32.PI / width).exp()))
+}
+
+priv fn Finish.weigh_hair(f: Finish, to: V3) -> (V3, f32) {
+    let s = f.strand
+    let sin_in = std.f32.clamp(to.dot(f.x), -1.0, 1.0)
+    let cos_in = std.f32.max(1.0 - sin_in * sin_in, 0.0).sqrt()
+    let angle = std.f32.atan2(to.dot(f.n), to.dot(f.y))
+    let sum = V3 {}
+    let density: f32 = 0.0
+    for i in 0..4u64 {
+        let (a, b) = s.tilted(i)
+        let k = along_lobe(sin_in, cos_in, a, b, long_spread(i)) * (if i == 3 { 1.0 / std.f32.TAU } else { around_lobe(angle - s.turn[i], s.width) })
+        sum = sum.add(s.share[i].scaled(k))
+        density += s.pick[i] * k
+    }
+    (sum, density)
+}
+
+priv fn Finish.sample_hair(f: Finish, mut r: Rng) -> Option<Bounce> {
+    let s = f.strand
+    let pick = r.next()
+    let i: u64 = 0
+    while i < 3 && pick >= s.pick[i] {
+        pick -= s.pick[i]
+        i += 1
+    }
+    let (a, b) = s.tilted(i)
+    let v = long_spread(i)
+    let u = std.f32.max(r.next(), 1e-5)
+    let c = 1.0 + v * (u + (1.0 - u) * (-2.0 / v).exp()).ln()
+    let sin_in = std.f32.clamp(std.f32.max(1.0 - c * c, 0.0).sqrt() * (std.f32.TAU * r.next()).cos() * b - c * a, -1.0, 1.0)
+    let cos_in = std.f32.max(1.0 - sin_in * sin_in, 0.0).sqrt()
+    let q = r.next()
+    let angle = std.f32.TAU * q
+    if i < 3 {
+        // The inverse of the bell curve's running total.
+        let low = 1.0 / (1.0 + (std.f32.PI / s.width).exp())
+        let p = std.f32.clamp(low + q * (1.0 - 2.0 * low), 1e-6, 0.999999)
+        angle = s.turn[i] - s.width * (1.0 / p - 1.0).ln()
+    }
+    let (sn, cs) = angle.sin_cos()
+    let to = f.x.scaled(sin_in).add(f.y.scaled(cos_in * cs)).add(f.n.scaled(cos_in * sn)).unit()
+    let (value, density) = f.weigh_hair(to)
+    if !(density > 1e-12) { return .None }
+    .Some(Bounce { to, weight: value.scaled(1.0 / density), density, exact: false })
+}
+
+/// Schlick's approximation. A surface without reflectance at normal incidence has none at all.
+@inline
+priv fn fresnel1(f0: f32, facing: f32) -> f32 {
+    if f0 <= 0.0 { return 0.0 }
+    let k = std.f32.clamp(1.0 - facing, 0.0, 1.0)
+    f0 + (1.0 - f0) * k * k * k * k * k
+}
+
+@inline
+priv fn fresnel(f0: V3, facing: f32) -> V3 {
+    if f0.x + f0.y + f0.z <= 0.0 { return V3 {} }
+    let k = std.f32.clamp(1.0 - facing, 0.0, 1.0)
+    f0.lerp(v3(1.0, 1.0, 1.0), k * k * k * k * k)
+}
+
+/// Exact reflectance between two clear media; `eta` is outside over inside.
+priv fn fresnel_glass(facing: f32, eta: f32) -> f32 {
+    let s2 = eta * eta * (1.0 - facing * facing)
+    if s2 >= 1.0 { return 1.0 }
+    let inner = (1.0 - s2).sqrt()
+    let a = (eta * facing - inner) / (eta * facing + inner)
+    let b = (facing - eta * inner) / (facing + eta * inner)
+    (a * a + b * b) * 0.5
+}
+
+/// Smith's masking of one direction for GGX.
+@inline
+priv fn unmasked(c: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha
+    2.0 * c / (c + (a2 + (1.0 - a2) * c * c).sqrt())
+}
+
+/// A facet normal as seen from `v` (Heitz 2018), in the surface's own frame where z is up.
+priv fn facet(v: V3, alpha: f32, r1: f32, r2: f32) -> V3 {
+    let h = v3(alpha * v.x, alpha * v.y, v.z).unit()
+    let flat = h.x * h.x + h.y * h.y
+    let a = if flat > 0.0 { v3(-h.y, h.x, 0.0).scaled(1.0 / flat.sqrt()) } else { v3(1.0, 0.0, 0.0) }
+    let b = h.cross(a)
+    let r = r1.sqrt()
+    let (s, c) = (std.f32.TAU * r2).sin_cos()
+    let k = 0.5 * (1.0 + h.z)
+    let t1 = r * c
+    let t2 = (1.0 - k) * std.f32.max(1.0 - t1 * t1, 0.0).sqrt() + k * r * s
+    let q = a.scaled(t1).add(b.scaled(t2)).add(h.scaled(std.f32.max(1.0 - t1 * t1 - t2 * t2, 0.0).sqrt()))
+    v3(alpha * q.x, alpha * q.y, std.f32.max(q.z, 1e-6)).unit()
+}
+
+/// Reflected share per unit of light and its sampling density, both for GGX with reflectance `f0`.
+priv fn gloss(f: Finish, f0: V3, alpha: f32, to: V3) -> (V3, f32) {
+    let no = f.out.dot(f.n)
+    let ni = to.dot(f.n)
+    if no <= 0.0 || ni <= 0.0 { return (V3 {}, 0.0) }
+    let h = f.out.add(to).unit()
+    let nh = std.f32.min(h.dot(f.n), 1.0)
+    let a2 = alpha * alpha
+    let k = nh * nh * (a2 - 1.0) + 1.0
+    let spread = a2 / (std.f32.PI * k * k)
+    let g = unmasked(no, alpha)
+    // Includes the cosine of the incoming light, which cancels one factor below.
+    (fresnel(f0, h.dot(to)).scaled(spread * g * unmasked(ni, alpha) / (4.0 * no)), g * spread / (4.0 * no))
+}
+
+priv const KEPT_STEPS: u32 = 16
+
+/// Measures, for each roughness (rows) and viewing angle (columns), how much light a white surface
+/// returns when every ray may touch only one facet. The rest bounces on and must not vanish.
+/// The second number is the part of it that grazing reflection adds (the split-sum form).
+priv fn kept_table() -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for row in 0..KEPT_STEPS {
+        let alpha = (row.to_f32() + 1.0) / KEPT_STEPS.to_f32()
+        for column in 0..KEPT_STEPS {
+            let c = (column.to_f32() + 0.5) / KEPT_STEPS.to_f32()
+            let v = v3((1.0 - c * c).sqrt(), 0.0, c)
+            let sum: f32 = 0.0
+            let edge: f32 = 0.0
+            for i in 0..256u32 {
+                let h = facet(v, alpha, ((i / 16).to_f32() + 0.5) / 16.0, ((i % 16).to_f32() + 0.5) / 16.0)
+                let to = mirrored(v, h)
+                if to.z > 0.0 {
+                    let k = 1.0 - std.f32.min(h.dot(v), 1.0)
+                    sum += unmasked(to.z, alpha)
+                    edge += unmasked(to.z, alpha) * k * k * k * k * k
+                }
+            }
+            out.push((sum / 256.0, edge / 256.0))
+        }
+    }
+    out
+}
+
+/// Reads `kept_table` between its entries.
+priv fn kept_share(table: [(f32, f32)], alpha: f32, facing: f32) -> (f32, f32) {
+    let last = (KEPT_STEPS - 1).to_f32()
+    let y = std.f32.clamp(alpha * KEPT_STEPS.to_f32() - 1.0, 0.0, last)
+    let x = std.f32.clamp(facing * KEPT_STEPS.to_f32() - 0.5, 0.0, last)
+    let (i, j) = (std.num.min(x.to_u32(), KEPT_STEPS - 2), std.num.min(y.to_u32(), KEPT_STEPS - 2))
+    let (fx, fy) = (x - i.to_f32(), y - j.to_f32())
+    let at = (j * KEPT_STEPS + i).to_u64()
+    let below = (j * KEPT_STEPS + KEPT_STEPS + i).to_u64()
+    let (a, b, c, d) = ((1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy)
+    (table[at].0 * a + table[at + 1].0 * b + table[below].0 * c + table[below + 1].0 * d, table[at].1 * a + table[at + 1].1 * b + table[below].1 * c + table[below + 1].1 * d)
+}
+
+/// How much light arriving from `to` leaves towards the viewer, cosine included, and the density
+/// with which `Finish.sample` would choose `to`. Mirror and glass parts are not in it.
+fn Finish.weigh(f: Finish, to: V3) -> (V3, f32) {
+    if f.fiber { return f.weigh_hair(to) }
+    let ni = to.dot(f.n)
+    let no = f.out.dot(f.n)
+    if no <= 0.0 { return (V3 {}, 0.0) }
+    if ni <= 0.0 {
+        // Only light scattered through a thin sheet arrives from behind.
+        let k = -ni * std.f32.INV_PI * f.thin * (1.0 - f.glass)
+        return (f.body.scaled(k * (1.0 - f.coat * fresnel1(0.04, no))), k * (1.0 - f.pick_coat) * (1.0 - f.pick_shine))
+    }
+    let under = 1.0 - f.coat * fresnel1(0.04, no)
+    let sum = f.body.scaled(ni * std.f32.INV_PI * under * (1.0 - f.thin))
+    let base = 1.0 - f.pick_coat
+    let density = base * (1.0 - f.pick_shine) * ni * std.f32.INV_PI * (1.0 - f.thin)
+    if f.alpha > 0.0 && f.pick_shine > 0.0 {
+        let (v, p) = gloss(f, f.shine, f.alpha, to)
+        sum = sum.add(v.mul(f.boost).scaled(under))
+        density += base * f.pick_shine * p
+    }
+    (sum.scaled(1.0 - f.glass), density * (1.0 - f.glass))
+}
+
+/// A continuation of the light path. `exact` marks mirror and glass bounces, which no light
+/// sample can reproduce.
+@derive(Copy)
+struct Bounce { to: V3, weight: V3, density: f32, exact: bool }
+
+fn Finish.sample(f: Finish, front: bool, mut r: Rng) -> Option<Bounce> {
+    if f.fiber { return f.sample_hair(mut r) }
+    let no = f.out.dot(f.n)
+    if no <= 0.0 { return .None }
+    if f.glass > 0.0 && r.next() < f.glass { return f.sample_glass(front, mut r) }
+    let pick = r.next()
+    if pick < f.pick_coat {
+        let to = mirrored(f.out, f.n)
+        let k = f.coat * fresnel1(0.04, no) / f.pick_coat
+        return .Some(Bounce { to, weight: v3(k, k, k), density: 0.0, exact: true })
+    }
+    let r1 = r.next()
+    let r2 = r.next()
+    let to = V3 {}
+    if r.next() < f.pick_shine {
+        if f.alpha == 0.0 {
+            let under = (1.0 - f.coat * fresnel1(0.04, no)) / ((1.0 - f.pick_coat) * f.pick_shine)
+            return .Some(Bounce { to: mirrored(f.out, f.n), weight: fresnel(f.shine, no).scaled(under), density: 0.0, exact: true })
+        }
+        let h = facet(v3(f.out.dot(f.x), f.out.dot(f.y), no), f.alpha, r1, r2)
+        to = mirrored(f.out, f.x.scaled(h.x).add(f.y.scaled(h.y)).add(f.n.scaled(h.z)))
+    } else {
+        let (a, b) = disk(r1, r2)
+        to = f.x.scaled(a).add(f.y.scaled(b)).add(f.n.scaled(std.f32.max(1.0 - a * a - b * b, 0.0).sqrt() * (if f.thin > 0.0 && r.next() < f.thin { -1.0 } else { 1.0 })))
+    }
+    let (v, p) = f.weigh(to)
+    let density = p / (1.0 - f.glass)
+    if density <= 0.0 { return .None }
+    .Some(Bounce { to: to.unit(), weight: v.scaled(1.0 / (density * (1.0 - f.glass))), density, exact: false })
+}
+
+@inline
+priv fn mirrored(v: V3, n: V3) -> V3 { n.scaled(2.0 * v.dot(n)).sub(v) }
+
+/// Reflects or refracts at a facet, in proportion to the exact reflectance.
+fn Finish.sample_glass(f: Finish, front: bool, mut r: Rng) -> Option<Bounce> {
+    let h = f.n
+    if f.alpha > 0.0 {
+        let q = facet(v3(f.out.dot(f.x), f.out.dot(f.y), f.out.dot(f.n)), f.alpha, r.next(), r.next())
+        h = f.x.scaled(q.x).add(f.y.scaled(q.y)).add(f.n.scaled(q.z))
+    }
+    let eta = if front { 1.0 / f.ior } else { f.ior }
+    let facing = std.f32.min(f.out.dot(h), 1.0)
+    if facing <= 0.0 { return .None }
+    let share = fresnel_glass(facing, eta)
+    let to = V3 {}
+    let tint = v3(1.0, 1.0, 1.0)
+    if r.next() < share {
+        to = mirrored(f.out, h)
+        if to.dot(f.n) <= 0.0 { return .None }
+    } else {
+        let inner = std.f32.max(1.0 - eta * eta * (1.0 - facing * facing), 0.0).sqrt()
+        to = f.out.scaled(-eta).add(h.scaled(eta * facing - inner)).unit()
+        if to.dot(f.n) >= 0.0 { return .None }
+        tint = f.tint
+    }
+    let k = if f.alpha > 0.0 { unmasked(to.dot(f.n).abs(), f.alpha) } else { 1.0 }
+    .Some(Bounce { to, weight: tint.scaled(k), density: 0.0, exact: true })
+}

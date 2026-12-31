@@ -1,0 +1,41 @@
+namespace visual
+
+const PAGE: Rect = Rect { x: 10.0, y: 20.0, w: 300.0, h: 200.0 }
+
+test "columns and rows fill the space exactly" {
+    let c = PAGE.columns(3, 15.0)
+    assert c.len() == 3 && c[0].x == 10.0 && c[2].right() == 310.0 && c[0].w == 90.0
+    let w = PAGE.columns_by([2.0, 1.0], 30.0)
+    assert w[0].w == 180.0 && w[1].x == 220.0 && w[1].right() == 310.0
+    let g = PAGE.grid(2, 2, 20.0)
+    assert g[3].right() == PAGE.right() && g[3].bottom() == PAGE.bottom()
+    assert g[0].union(g[3]) == PAGE
+}
+
+priv fn starts(sizes: [f32], j: Justify) -> Vec<f32> { [r.x - 10.0 for r in PAGE.row_of(sizes, 20.0, j)] }
+
+test "justify distributes the free space" {
+    let sizes = [50.0f32, 50.0]
+    assert starts(sizes, .Start) == [0.0f32, 70.0]
+    assert starts(sizes, .Center) == [90.0f32, 160.0]
+    assert starts(sizes, .End) == [180.0f32, 250.0]
+    assert starts(sizes, .SpaceBetween) == [0.0f32, 250.0]
+}
+
+test "anchors, aspect ratios and cuts" {
+    assert PAGE.place(100.0, 50.0, .BottomRight) == Rect.new(210.0, 170.0, 100.0, 50.0)
+    assert PAGE.fit(1.0) == Rect.new(60.0, 20.0, 200.0, 200.0)
+    assert PAGE.cover(1.0) == Rect.new(10.0, -30.0, 300.0, 300.0)
+    let (top, rest) = PAGE.cut_top(50.0)
+    assert top.h == 50.0 && rest.y == 70.0 && rest.bottom() == PAGE.bottom()
+    assert PAGE.inset(500.0).w == 0.0
+}
+
+test "every theme's text is readable on its background and surface" {
+    for style in [Style.Minimalist, .Swiss, .Editorial, .Luxury, .Brutalist, .Fintech, .Technology, .Corporate, .Retro, .Futuristic, .Cinematic, .Glass] {
+        let t = Theme.of(style)
+        assert t.ink.contrast(t.background) >= 7.0
+        assert t.muted.contrast(t.background) >= 4.0
+        if t.surface.a == 1.0 { assert t.ink.contrast(t.surface) >= 7.0 }
+    }
+}

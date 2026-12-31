@@ -1,0 +1,141 @@
+namespace visual
+
+@derive(Copy, Eq, Show)
+pub enum FillRule { NonZero, EvenOdd }
+
+/// How much of each pixel a shape covers, for the pixels inside `x, y, w, h`.
+priv struct Coverage {
+    x: u32
+    y: u32
+    w: u32
+    h: u32
+    values: Vec<f32>
+}
+
+@derive(Copy)
+priv struct Edge { x: f32, y: f32, bottom: f32, slope: f32, winding: i32 }
+
+@derive(Copy)
+priv struct Crossing { x: f32, edge: u64 }
+
+/// Scan-converts contours in pixel space, clipped to `width x height`.
+///
+/// Each pixel row is cut into `lines` sample lines. Along a line the covered spans are exact
+/// (to `f32`), so vertical edges have continuous coverage and near-horizontal ones `lines` levels.
+/// Overlapping contours are united by the fill rule before coverage is counted.
+priv fn rasterize(shape: Contours, rule: FillRule, width: u32, height: u32, lines: u32) -> Coverage {
+    let empty = Coverage { x: 0, y: 0, w: 0, h: 0, values: [] }
+    let .Some(box) = shape.bounds() else { return empty }
+    let x0 = std.f32.clamp(box.x.floor(), 0.0, width.to_f32()).to_u32()
+    let y0 = std.f32.clamp(box.y.floor(), 0.0, height.to_f32()).to_u32()
+    let x1 = std.f32.clamp(box.right().ceil(), 0.0, width.to_f32()).to_u32()
+    let y1 = std.f32.clamp(box.bottom().ceil(), 0.0, height.to_f32()).to_u32()
+    if x0 >= x1 || y0 >= y1 { return empty }
+
+    let edges = edges_of(shape, y0.to_f32(), y1.to_f32())
+    edges.sort_by { a, b => if a.y < b.y { Ordering.Less } else if a.y > b.y { .Greater } else { .Equal } }
+
+    let w = (x1 - x0).to_u64()
+    let values: Vec<f32> = Vec.filled(w * (y1 - y0).to_u64(), 0.0)
+    let active: Vec<u64> = []
+    let crossings: Vec<Crossing> = []
+    let steps: Vec<f32> = Vec.filled(w + 1, 0.0)
+    let next: u64 = 0
+    let weight = 1.0 / lines.to_f32()
+    for py in y0..y1 {
+        let row = (py - y0).to_u64() * w
+        let touched = false
+        for k in 0..lines {
+            let y = py.to_f32() + (k.to_f32() + 0.5) * weight
+            while next < edges.len() && edges[next].y <= y {
+                active.push(next)
+                next += 1
+            }
+            crossings.clear()
+            for e in active {
+                if edges[e].bottom > y {
+                    let x = edges[e].x + (y - edges[e].y) * edges[e].slope - x0.to_f32()
+                    insert_crossing(mut crossings, Crossing { x, edge: e })
+                }
+            }
+            // Edges rarely swap places between sample lines, so keeping them in crossing order
+            // makes the next insertion sort close to linear.
+            active.clear()
+            for c in crossings { active.push(c.edge) }
+            let winding: i32 = 0
+            for j in 0..crossings.len() {
+                let was = is_inside(winding, rule)
+                if j > 0 && was {
+                    add_span(mut values, row, mut steps, crossings[j - 1].x, crossings[j].x, w, weight)
+                    touched = true
+                }
+                winding += edges[crossings[j].edge].winding
+            }
+        }
+        if touched {
+            let run: f32 = 0.0
+            for i in 0..w {
+                run += steps[i]
+                steps[i] = 0.0
+                values[row + i] = std.f32.clamp(values[row + i] + run, 0.0, 1.0)
+            }
+            steps[w] = 0.0
+        }
+    }
+    Coverage { x: x0, y: y0, w: x1 - x0, h: y1 - y0, values }
+}
+
+priv fn is_inside(winding: i32, rule: FillRule) -> bool {
+    match rule {
+        .NonZero => winding != 0
+        .EvenOdd => winding % 2 != 0
+    }
+}
+
+/// Non-horizontal sides, pointing down; `winding` remembers the original direction.
+priv fn edges_of(shape: Contours, top: f32, bottom: f32) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    for c in 0..shape.ends.len() {
+        let from = shape.start_of(c)
+        let n = shape.ends[c] - from
+        for i in 0..n {
+            let a = shape.points[from + i]
+            let b = shape.points[from + (i + 1) % n]
+            if a.y == b.y || std.f32.max(a.y, b.y) <= top || std.f32.min(a.y, b.y) >= bottom { continue }
+            let slope = (b.x - a.x) / (b.y - a.y)
+            edges.push(if a.y < b.y {
+                Edge { x: a.x, y: a.y, bottom: b.y, slope, winding: 1 }
+            } else {
+                Edge { x: b.x, y: b.y, bottom: a.y, slope, winding: -1 }
+            })
+        }
+    }
+    edges
+}
+
+priv fn insert_crossing(mut sorted: Vec<Crossing>, c: Crossing) {
+    sorted.push(c)
+    let i = sorted.len() - 1
+    while i > 0 && sorted[i - 1].x > c.x {
+        sorted[i] = sorted[i - 1]
+        i -= 1
+    }
+    sorted[i] = c
+}
+
+/// Adds `weight` over `from..to`: partial pixels directly, whole pixels as a running step.
+priv fn add_span(mut values: Vec<f32>, row: u64, mut steps: Vec<f32>, from: f32, to: f32, w: u64, weight: f32) {
+    let a = std.f32.clamp(from, 0.0, w.to_f32())
+    let b = std.f32.clamp(to, 0.0, w.to_f32())
+    if a >= b { return }
+    let first = a.to_u64()
+    let last = b.to_u64()
+    if first == last {
+        values[row + first] += (b - a) * weight
+        return
+    }
+    values[row + first] += (first.to_f32() + 1.0 - a) * weight
+    steps[first + 1] += weight
+    steps[last] -= weight
+    if last < w { values[row + last] += (b - last.to_f32()) * weight }
+}

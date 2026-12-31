@@ -1,0 +1,197 @@
+namespace drawings.wanderer
+
+/// Clouds lit from behind: for every pixel, the light left after crossing the cloud towards the sun.
+priv fn cloud_canvas() -> visual.Canvas fails { visual.Error } {
+    let k: f32 = 1.6
+    let out = visual.Canvas.new((1920.0 / k).to_u32(), (670.0 / k).to_u32())?
+    for j in 0..out.height() {
+        for i in 0..out.width() {
+            let x = i.to_f32() * k
+            let y = j.to_f32() * k
+            let d = cloud_density(x, y)
+            if d <= 0.004 { continue }
+            let to = visual.Point.at(SUN_X - x, SUN_Y - y)
+            let far = to.length()
+            let step = to.scaled(1.0 / std.f32.max(far, 1.0))
+            let depth: f32 = 0.0
+            let reach: f32 = 9.0
+            for _ in 0..6u32 {
+                depth += cloud_density(x + step.x * reach, y + step.y * reach) * 0.42
+                reach *= 1.62
+            }
+            let lit = (-depth * 1.15).exp()
+            let near = std.f32.clamp(1.0 - far / 1500.0, 0.0, 1.0)
+            let body = c(0x3A3F7A).mix(c(0x8A4A86), near).mix(c(0xC8627A), near * near * 0.7)
+            let sunlit = c(0xFF8E62).mix(c(0xFFC26A), near).mix(c(0xFFF0C4), near * near * 0.6)
+            // Thin edges scatter the most light forward.
+            let edge = lit * (1.0 - d * 0.35) + 0.35 * (1.0 - d) * near
+            out.blend_pixel(i, j, body.mix(sunlit, std.f32.clamp(edge, 0.0, 1.0)), 1.0 - (-d * 3.2).exp())
+        }
+    }
+    out
+}
+
+priv fn cloud_density(x: f32, y: f32) -> f32 {
+    let bend = visual.Texture { kind: .Fbm, scale: 420.0, seed: 21 }.value(x, y * 1.6, 1.0) - 0.5
+    let big = visual.Texture { kind: .Fbm, scale: 360.0, seed: 5 }.value(x + bend * 190.0, y * 2.5 + bend * 160.0, 1.0)
+    let fine = visual.Texture { kind: .Fbm, scale: 74.0, seed: 8 }.value(x, y * 1.7, 1.0) - 0.5
+    // Fewer clouds just above the horizon, so the sun stays clear.
+    let floor = 0.485 + 0.16 * std.f32.clamp((y - 430.0) / 190.0, 0.0, 1.0)
+    std.f32.clamp((big + fine * 0.22 - floor) * 6.0, 0.0, 1.0)
+}
+
+/// A small three-channel picture for wide blurs.
+struct Glow { w: u32, h: u32, px: Vec<visual.Point>, blue: Vec<f32> }
+
+priv fn Glow.look(b: Glow, u: f32, v: f32) -> (f32, f32, f32) {
+    let x = std.f32.clamp(u * b.w.to_f32() - 0.5, 0.0, (b.w - 1).to_f32())
+    let y = std.f32.clamp(v * b.h.to_f32() - 0.5, 0.0, (b.h - 1).to_f32())
+    let (x0, y0) = (x.to_u32(), y.to_u32())
+    let (fx, fy) = (x - x0.to_f32(), y - y0.to_f32())
+    let (x1, y1) = (std.num.min(x0 + 1, b.w - 1), std.num.min(y0 + 1, b.h - 1))
+    let at = [(y0 * b.w + x0).to_u64(), (y0 * b.w + x1).to_u64(), (y1 * b.w + x0).to_u64(), (y1 * b.w + x1).to_u64()]
+    let k = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy]
+    let (r, g, l) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..4u64 { r += b.px[at[i]].x * k[i]; g += b.px[at[i]].y * k[i]; l += b.blue[at[i]] * k[i] }
+    (r, g, l)
+}
+
+/// The picture's brightest parts at a small size.
+priv fn highlights(s: visual.Canvas, from: f32) -> Glow {
+    let (w, h) = (480u32, 270u32)
+    let out = Glow { w, h, px: [], blue: [] }
+    let step = s.width() / w
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = (0.0f32, 0.0f32, 0.0f32)
+            for j in 0..2u32 {
+                for i in 0..2u32 {
+                    let p = s.at(s.offset(x * step + i * step / 2, y * step + j * step / 2))
+                    let k = std.f32.clamp((0.3 * p.r + 0.6 * p.g + 0.1 * p.b - from) / (1.0 - from), 0.0, 1.0) * 0.25
+                    r += p.r * k
+                    g += p.g * k
+                    b += p.b * k
+                }
+            }
+            out.px.push(visual.Point.at(r, g))
+            out.blue.push(b)
+        }
+    }
+    out
+}
+
+/// Three box blurs in each direction, close to a Gaussian.
+priv fn Glow.spread(move b: Glow, radius: i64) -> Glow {
+    let now = b
+    for pass in 0..6u32 {
+        let along = pass % 2 == 0
+        let next = Glow { w: now.w, h: now.h, px: [], blue: [] }
+        let (w, h) = (now.w.to_i64(), now.h.to_i64())
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, l) = (0.0f32, 0.0f32, 0.0f32)
+                for o in -radius..radius + 1 {
+                    let qx = std.num.clamp(if along { x + o } else { x }, 0, w - 1)
+                    let qy = std.num.clamp(if along { y } else { y + o }, 0, h - 1)
+                    let i = (qy * w + qx).to_u64()
+                    r += now.px[i].x
+                    g += now.px[i].y
+                    l += now.blue[i]
+                }
+                let k = 1.0 / (radius * 2 + 1).to_f32()
+                next.px.push(visual.Point.at(r * k, g * k))
+                next.blue.push(l * k)
+            }
+        }
+        now = next
+    }
+    now
+}
+
+/// Light smeared away from the sun. Whatever stands in front of the sky casts a dark shaft.
+priv fn Glow.shafts(b: Glow) -> Glow {
+    let out = Glow { w: b.w, h: b.h, px: [], blue: [] }
+    let (su, sv) = (SUN_X / 1920.0, SUN_Y / 1080.0)
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let u = (x.to_f32() + 0.5) / b.w.to_f32()
+            let v = (y.to_f32() + 0.5) / b.h.to_f32()
+            let (r, g, l) = (0.0f32, 0.0f32, 0.0f32)
+            let fade: f32 = 1.0
+            let total: f32 = 0.0
+            for i in 0..56u32 {
+                let t = (i.to_f32() + rnd(y * b.w + x, 301)) / 56.0 * 0.92
+                let q = b.look(u + (su - u) * t, v + (sv - v) * t)
+                r += q.0 * fade
+                g += q.1 * fade
+                l += q.2 * fade
+                total += fade
+                fade *= 0.975
+            }
+            out.px.push(visual.Point.at(r / total, g / total))
+            out.blue.push(l / total)
+        }
+    }
+    out
+}
+
+/// The film look: shafts, bloom, lens dispersion, split toning and grain, in that order.
+priv fn developed(s: visual.Canvas) -> visual.Canvas fails { visual.Error } {
+    let out = visual.Canvas.new(s.width(), s.height())?
+    let shafts = highlights(s, 0.54).shafts().spread(1)
+    let bloom = highlights(s, 0.66).spread(5)
+    let halo = highlights(s, 0.80).spread(16)
+    let (w, h) = (s.width().to_f32(), s.height().to_f32())
+    let most = w / 1920.0 * 0.6
+    for y in 0..s.height() {
+        for x in 0..s.width() {
+            let u = (x.to_f32() + 0.5) / w
+            let v = (y.to_f32() + 0.5) / h
+            let (cx, cy) = (u * 2.0 - 1.0, v * 2.0 - 1.0)
+            let away = (cx * cx + cy * cy) * most
+            let i = s.offset(x, y)
+            let p = s.at(i)
+            let red = s.at(s.offset(moved(x, cx * away, s.width()), moved(y, cy * away, s.height()))).r
+            let blue = s.at(s.offset(moved(x, -cx * away, s.width()), moved(y, -cy * away, s.height()))).b
+            let a = shafts.look(u, v)
+            let b = bloom.look(u, v)
+            let e = halo.look(u, v)
+            let r = screen(red, a.0 * 0.46 + b.0 * 0.20 + e.0 * 0.22)
+            let g = screen(p.g, a.1 * 0.34 + b.1 * 0.17 + e.1 * 0.13)
+            let l = screen(blue, a.2 * 0.20 + b.2 * 0.15 + e.2 * 0.08)
+            // Shadows lean to indigo and highlights to gold.
+            let luma = 0.3 * r + 0.6 * g + 0.1 * l
+            let low = (1.0 - luma) * (1.0 - luma)
+            let high = luma * luma
+            r = curve(r - 0.018 * low + 0.030 * high)
+            g = curve(g - 0.020 * low + 0.010 * high)
+            l = curve(l + 0.030 * low - 0.040 * high)
+            let n = (rnd(y * s.width() + x, 311) + rnd(y * s.width() + x, 312) - 1.0) * 0.030
+            let paper = (visual.Texture { kind: .Perlin, scale: 5.0, seed: 3 }.value(u * 1920.0, v * 1080.0, 1.0) - 0.5) * 0.022
+            let edge = 1.0 - 0.17 * std.f32.clamp((cx * cx + cy * cy) - 0.55, 0.0, 1.0)
+            out.blend_pixel(x, y, visual.Color.rgb(part((r + n + paper) * edge), part((g + n + paper) * edge), part((l + n + paper) * edge)), 1.0)
+        }
+    }
+    out
+}
+
+priv fn part(v: f32) -> f32 { std.f32.clamp(v, 0.0, 1.0) }
+
+priv fn screen(a: f32, b: f32) -> f32 { 1.0 - (1.0 - part(a)) * (1.0 - part(b)) }
+
+/// A gentle S: a little more contrast around the middle.
+priv fn curve(v: f32) -> f32 {
+    let x = part(v)
+    x * 0.72 + x * x * (3.0 - 2.0 * x) * 0.28
+}
+
+priv fn moved(x: u32, by: f32, size: u32) -> u32 { std.f32.clamp(x.to_f32() + by + 0.5, 0.0, (size - 1).to_f32()).to_u32() }
+
+/// Renders, applies the film look and saves.
+pub fn shoot(s: visual.Scene, path: str, options: visual.RenderOptions) needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let raw = s.render_with(options)?
+    let drawn = std.perf.now_ns()
+    developed(raw)?.save(path)?
+    std.sys.Stdio.eprintln("$path: ${raw.width()}x${raw.height()}, drawn in ${(drawn - start) / 1_000_000} ms, finished in ${(std.perf.now_ns() - drawn) / 1_000_000} ms")
+}

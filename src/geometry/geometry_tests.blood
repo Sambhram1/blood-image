@@ -1,0 +1,39 @@
+namespace visual
+
+priv fn near(a: Point, b: Point, eps: f32) -> bool { a.sub(b).length() < eps }
+
+test "transforms apply in reading order and invert" {
+    let t = Transform.move_by(10.0, 0.0).rotate(90.0).scale(2.0, 3.0)
+    assert near(t.apply(Point.at(0.0, 0.0)), Point.at(0.0, 30.0), 1e-4)
+    let .Some(back) = t.inverse() else { return }
+    assert near(back.apply(t.apply(Point.at(3.0, -7.0))), Point.at(3.0, -7.0), 1e-3)
+    assert Transform.scale_by(0.0, 1.0).inverse() == .None
+    assert near(Transform.turn_about(Point.at(5.0, 5.0), 180.0).apply(Point.at(6.0, 5.0)), Point.at(4.0, 5.0), 1e-4)
+}
+
+test "bounds follow the curve, not its control points" {
+    let p = Path.new()
+    p.move_to(0.0, 0.0)
+    p.cubic_to(0.0, 100.0, 100.0, 100.0, 100.0, 0.0)
+    let b = p.bounds() ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert (b.h - 75.0).abs() < 0.1 && (b.w - 100.0).abs() < 0.01
+    assert Path.new().bounds() == .None
+}
+
+test "flattened circles stay within the tolerance" {
+    for r in [1.0f32, 20.0, 900.0] {
+        let c = flatten(Path.circle(0.0, 0.0, r), Transform {}, 0.05)
+        for i in 1..c.points.len() {
+            let middle = c.points[i - 1].lerp(c.points[i], 0.5).length()
+            assert (middle - r).abs() < 0.05 + r * 0.0004
+        }
+    }
+}
+
+test "arcs reach their end points" {
+    let p = Path.new()
+    p.arc(Point.at(0.0, 0.0), 10.0, 0.0, 270.0)
+    let c = flatten(p, Transform {}, 0.01)
+    assert near(c.points[0], Point.at(10.0, 0.0), 1e-3)
+    assert near(c.points[c.points.len() - 1], Point.at(0.0, -10.0), 1e-3)
+}

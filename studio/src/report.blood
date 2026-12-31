@@ -1,0 +1,55 @@
+namespace studio
+
+/// What to do with a finished drawing. Paths are relative to the working directory; an empty
+/// path skips that output.
+pub struct Job {
+    pub output: str = ""
+    pub overlay: str = ""
+    pub preview: str = ""
+    pub options: visual.RenderOptions = visual.RenderOptions {}
+}
+
+@derive(Eq, std.Json)
+pub struct Finding { pub severity: str, pub kind: str, pub subject: str, pub detail: str }
+
+/// Printed as one line of JSON for whoever started the program.
+@derive(Eq, std.Json)
+pub struct Report {
+    pub width: u32
+    pub height: u32
+    pub render_ms: u64
+    pub heap_bytes: u64
+    pub output: str
+    pub overlay: str
+    pub preview: str
+    pub findings: Vec<Finding>
+}
+
+const PREVIEW_SIDE: f32 = 900.0
+
+/// Renders, inspects, writes the requested files and prints the report.
+pub fn report(s: visual.Scene, job: Job) needs { std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let heap = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    let canvas = s.render_with(job.options)?
+    let render_ms = (std.perf.now_ns() - start) / 1_000_000
+    let heap_bytes = std.perf.heap_bytes() - heap
+    if !job.output.is_empty() { canvas.save(job.output)? }
+    if !job.overlay.is_empty() { shrink(s.overlay(canvas)?)?.save(job.overlay)? }
+    if !job.preview.is_empty() { shrink(canvas)?.save(job.preview)? }
+    let findings = [Finding { severity: bare("${i.severity}"), kind: bare("${i.kind}"), subject: i.subject.clone(), detail: i.detail.clone() } for i in s.inspect(canvas)]
+    let out = Report { width: canvas.width(), height: canvas.height(), render_ms, heap_bytes, output: job.output.clone(), overlay: job.overlay.clone(), preview: job.preview.clone(), findings }
+    std.sys.Stdio.write_out("${std.json.encode(out)}\n")?
+}
+
+/// A copy whose longer side is at most `PREVIEW_SIDE`.
+priv fn shrink(c: visual.Canvas) -> visual.Canvas fails { visual.Error } {
+    let w = c.width().to_f32()
+    let h = c.height().to_f32()
+    let k = std.f32.min(PREVIEW_SIDE / std.f32.max(w, h), 1.0)
+    let s = visual.Scene.new(std.f32.max((w * k).round(), 1.0).to_u32(), std.f32.max((h * k).round(), 1.0).to_u32(), visual.Fonts.new())?
+    s.picture(c, s.frame())
+    s.render()?
+}
+
+priv fn bare(shown: str) -> str { shown[(shown.find(".") ?? 0) + 1..].clone() }

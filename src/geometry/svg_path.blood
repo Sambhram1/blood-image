@@ -1,0 +1,175 @@
+namespace visual
+
+/// Reads SVG path data, such as `"M10 10 h80 v80 h-80 z"`. Every command is supported,
+/// absolute and relative, including elliptical arcs and implicit repeats.
+pub fn Path.svg(data: str) -> Path fails { Error } {
+    let r = PathReader { bytes: std.bytes.of_str(data), at: 0 }
+    let p = Path.new()
+    let here = Point.at(0.0, 0.0)
+    let start = here
+    // The last control point, which `S` and `T` mirror. It only counts after a curve of the same kind.
+    let control = here
+    let last: u32 = ' '
+    let command: u32 = ' '
+    while r.peek() is .Some(next) {
+        if is_letter(next) {
+            command = next
+            r.at += 1
+        } else if command == ' ' || lower(command) == 'z' {
+            fail .InvalidPath { at: r.at, reason: "expected a command letter" }
+        }
+        let kind = lower(command)
+        if p.is_empty() && kind != 'm' { fail .InvalidPath { at: r.at, reason: "path data must start with M or m" } }
+        let base = if command == kind { here } else { Point.at(0.0, 0.0) }
+        if kind == 'z' {
+            p.close()
+            here = start
+        } else if kind == 'm' {
+            here = r.point(base)?
+            start = here
+            p.move_to(here.x, here.y)
+            // Further pairs after a move are lines.
+            command = if command == 'm' { 'l' } else { 'L' }
+        } else {
+            // Drawing on after `z` begins a new contour where the old one began.
+            if last == 'z' { p.move_to(here.x, here.y) }
+            if kind == 'l' {
+                here = r.point(base)?
+                p.line_to(here.x, here.y)
+            } else if kind == 'h' {
+                here = Point.at(base.x + r.number()?, here.y)
+                p.line_to(here.x, here.y)
+            } else if kind == 'v' {
+                here = Point.at(here.x, base.y + r.number()?)
+                p.line_to(here.x, here.y)
+            } else if kind == 'c' || kind == 's' {
+                let c1 = if kind == 'c' { r.point(base)? } else if last == 'c' || last == 's' { mirror(control, here) } else { here }
+                control = r.point(base)?
+                here = r.point(base)?
+                p.cubic_to(c1.x, c1.y, control.x, control.y, here.x, here.y)
+            } else if kind == 'q' || kind == 't' {
+                control = if kind == 'q' { r.point(base)? } else if last == 'q' || last == 't' { mirror(control, here) } else { here }
+                here = r.point(base)?
+                p.quad_to(control.x, control.y, here.x, here.y)
+            } else if kind == 'a' {
+                let rx = r.number()?
+                let ry = r.number()?
+                let turn = r.number()?
+                let large = r.flag()?
+                let sweep = r.flag()?
+                let to = r.point(base)?
+                add_svg_arc(mut p, here, to, rx.abs(), ry.abs(), turn, large, sweep)
+                here = to
+            } else {
+                fail .InvalidPath { at: r.at - 1, reason: "unknown command" }
+            }
+        }
+        last = kind
+    }
+    p
+}
+
+priv struct PathReader { bytes: Vec<u8>, at: u64 }
+
+/// The next byte that is not a separator, without consuming it.
+priv fn PathReader.peek(mut r: PathReader) -> Option<u32> {
+    while r.at < r.bytes.len() {
+        let b = r.bytes[r.at].to_u32()
+        if b != ' ' && b != ',' && b != '\n' && b != '\t' && b != '\r' { return .Some(b) }
+        r.at += 1
+    }
+    .None
+}
+
+priv fn PathReader.point(mut r: PathReader, base: Point) -> Point fails { Error } {
+    let x = r.number()?
+    let y = r.number()?
+    Point.at(base.x + x, base.y + y)
+}
+
+/// Arc flags may be written without separators: `a5 5 0 0110 10`.
+priv fn PathReader.flag(mut r: PathReader) -> bool fails { Error } {
+    let b = r.peek() ?? ' '
+    if b != '0' && b != '1' { fail .InvalidPath { at: r.at, reason: "an arc flag must be 0 or 1" } }
+    r.at += 1
+    b == '1'
+}
+
+/// `-1.5e3`, `.5`, and run-together forms such as `1.5.5` and `3-4`.
+priv fn PathReader.number(mut r: PathReader) -> f32 fails { Error } {
+    let _ = r.peek()
+    let from = r.at
+    let i = from
+    let digits: u64 = 0
+    if i < r.bytes.len() && (r.bytes[i].to_u32() == '-' || r.bytes[i].to_u32() == '+') { i += 1 }
+    let dotted = false
+    while i < r.bytes.len() {
+        let b = r.bytes[i].to_u32()
+        if is_digit(b) { digits += 1 } else if b == '.' && !dotted { dotted = true } else { break }
+        i += 1
+    }
+    if digits == 0 { fail .InvalidPath { at: from, reason: "expected a number" } }
+    if i < r.bytes.len() && lower(r.bytes[i].to_u32()) == 'e' {
+        let e = i + 1
+        if e < r.bytes.len() && (r.bytes[e].to_u32() == '-' || r.bytes[e].to_u32() == '+') { e += 1 }
+        if e < r.bytes.len() && is_digit(r.bytes[e].to_u32()) {
+            while e < r.bytes.len() && is_digit(r.bytes[e].to_u32()) { e += 1 }
+            i = e
+        }
+    }
+    let skip: u64 = if r.bytes[from].to_u32() == '+' { 1 } else { 0 }
+    let text = ""
+    for b in r.bytes[from + skip..i] { std.text.push_char(mut text, std.text.Char(b.to_u32())) }
+    r.at = i
+    let value = (std.num.parse_f64(text) catch { _ => fail Error.InvalidPath { at: from, reason: "expected a number" } }).to_f32()
+    if !value.is_finite() { fail .InvalidPath { at: from, reason: "the number is out of range" } }
+    value
+}
+
+priv fn is_digit(b: u32) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_letter(b: u32) -> bool { lower(b) >= 'a' && lower(b) <= 'z' }
+
+priv fn lower(b: u32) -> u32 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn mirror(p: Point, about: Point) -> Point { Point.at(2.0 * about.x - p.x, 2.0 * about.y - p.y) }
+
+/// Endpoint to centre conversion from the SVG specification, appendix B.2.4.
+priv fn add_svg_arc(mut p: Path, from: Point, to: Point, rx: f32, ry: f32, turn: f32, large: bool, sweep: bool) {
+    if from == to { return }
+    if rx == 0.0 || ry == 0.0 {
+        p.line_to(to.x, to.y)
+        return
+    }
+    let (sin, cos) = radians(turn).sin_cos()
+    let half = from.sub(to).scaled(0.5)
+    let x = cos * half.x + sin * half.y
+    let y = -sin * half.x + cos * half.y
+    // Radii too small to reach are scaled up until they just do.
+    let need = (x / rx) * (x / rx) + (y / ry) * (y / ry)
+    let grow = if need > 1.0 { need.sqrt() } else { 1.0 }
+    let a = rx * grow
+    let b = ry * grow
+    let below = a * a * y * y + b * b * x * x
+    let root = (std.f32.max(a * a * b * b - below, 0.0) / below).sqrt() * (if large == sweep { -1.0 } else { 1.0 })
+    let cx = root * a * y / b
+    let cy = -root * b * x / a
+    let begin = ((y - cy) / b).atan2((x - cx) / a)
+    let span = ((-y - cy) / b).atan2((-x - cx) / a) - begin
+    if sweep && span < 0.0 { span += 6.2831855 }
+    if !sweep && span > 0.0 { span -= 6.2831855 }
+    let middle = from.lerp(to, 0.5)
+    let place = Transform { a: a * cos, b: a * sin, c: -b * sin, d: b * cos, e: cos * cx - sin * cy + middle.x, f: sin * cx + cos * cy + middle.y }
+    let steps = std.f32.max((span.abs() / 1.5707964 - 0.001).ceil(), 1.0).to_u32()
+    let step = span / steps.to_f32()
+    let k = 4.0 / 3.0 * (step / 4.0).tan()
+    for i in 0..steps {
+        let (s0, c0) = (begin + step * i.to_f32()).sin_cos()
+        let (s1, c1) = (begin + step * (i + 1).to_f32()).sin_cos()
+        let u = place.apply(Point.at(c0 - k * s0, s0 + k * c0))
+        let v = place.apply(Point.at(c1 + k * s1, s1 - k * c1))
+        // The last point is the one asked for, not one that rounding moved.
+        let end = if i + 1 == steps { to } else { place.apply(Point.at(c1, s1)) }
+        p.cubic_to(u.x, u.y, v.x, v.y, end.x, end.y)
+    }
+}

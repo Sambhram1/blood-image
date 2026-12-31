@@ -1,0 +1,197 @@
+namespace visual
+
+/// A filter over a finished layer. Every `sigma` is the standard deviation of a Gaussian in
+/// scene units; a CSS `box-shadow` blur of 40px is `sigma: 20.0`. Lengths scale with the render.
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    Blur { sigma: f32 }
+    BoxBlur { radius: f32 }
+    /// Smears along `angle` degrees, `length` end to end.
+    MotionBlur { length: f32, angle: f32 }
+    DropShadow { dx: f32, dy: f32, sigma: f32, color: Color }
+    InnerShadow { dx: f32, dy: f32, sigma: f32, color: Color }
+    /// `strength` above 1 makes the glow denser near the edge.
+    OuterGlow { sigma: f32, color: Color, strength: f32 = 1.0 }
+    InnerGlow { sigma: f32, color: Color, strength: f32 = 1.0 }
+    Sharpen { sigma: f32 = 1.0, amount: f32 = 0.5 }
+    /// `brightness` is added; `contrast` and `saturation` multiply, 1 leaves them alone.
+    Adjust { brightness: f32 = 0.0, contrast: f32 = 1.0, saturation: f32 = 1.0 }
+    /// Monochrome film grain; `amount` 0.04 is subtle, 0.15 is heavy.
+    Grain { amount: f32, seed: u32 = 1 }
+    /// Darkens towards the corners, starting `inner` (0 centre, 1 corner) of the way out.
+    Vignette { amount: f32, inner: f32 = 0.4 }
+    /// Moves pixels by up to `amount`, following two samples of `texture`.
+    Displace { texture: Texture, amount: f32 }
+}
+
+priv fn apply_effect(mut c: Canvas, effect: Effect, scale: f32) {
+    let w = c.width.to_u64()
+    let h = c.height.to_u64()
+    match effect {
+        .Blur { sigma } => gaussian(mut c.px, w, h, 4, sigma * scale, .Transparent)
+        .BoxBlur { radius } => box_blur(mut c.px, w, h, 4, radius * scale)
+        .MotionBlur { length, angle } => motion_blur(mut c, length * scale, angle)
+        .DropShadow { dx, dy, sigma, color } => {
+            let shade = shifted_alpha(c, dx * scale, dy * scale, false)
+            gaussian(mut shade, w, h, 1, sigma * scale, .Transparent)
+            paint_under(mut c, shade, color, 1.0)
+        }
+        .OuterGlow { sigma, color, strength } => {
+            let shade = shifted_alpha(c, 0.0, 0.0, false)
+            gaussian(mut shade, w, h, 1, sigma * scale, .Transparent)
+            paint_under(mut c, shade, color, strength)
+        }
+        .InnerShadow { dx, dy, sigma, color } => {
+            let shade = shifted_alpha(c, dx * scale, dy * scale, true)
+            gaussian(mut shade, w, h, 1, sigma * scale, .Extend)
+            paint_inside(mut c, shade, color, 1.0)
+        }
+        .InnerGlow { sigma, color, strength } => {
+            let shade = shifted_alpha(c, 0.0, 0.0, true)
+            gaussian(mut shade, w, h, 1, sigma * scale, .Extend)
+            paint_inside(mut c, shade, color, strength)
+        }
+        .Sharpen { sigma, amount } => {
+            let soft = c.px.clone()
+            gaussian(mut soft, w, h, 4, sigma * scale, .Extend)
+            each_pixel(mut c) { i, p =>
+                Pixel { r: p.r + (p.r - soft[i]) * amount, g: p.g + (p.g - soft[i + 1]) * amount, b: p.b + (p.b - soft[i + 2]) * amount, a: p.a }
+            }
+        }
+        .Adjust { brightness, contrast, saturation } => {
+            each_pixel(mut c) { _, p =>
+                let grey = 0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b
+                let lift = (brightness + 0.5 - 0.5 * contrast) * p.a
+                Pixel {
+                    r: (grey + (p.r - grey) * saturation) * contrast + lift
+                    g: (grey + (p.g - grey) * saturation) * contrast + lift
+                    b: (grey + (p.b - grey) * saturation) * contrast + lift
+                    a: p.a
+                }
+            }
+        }
+        .Grain { amount, seed } => {
+            each_pixel(mut c) { i, p =>
+                let x = (i / 4 % w).to_u32()
+                let y = (i / 4 / w).to_u32()
+                let d = (hash01(x, y, seed) + hash01(x, y, seed ^ 0x9E37) - 1.0) * amount * p.a
+                Pixel { r: p.r + d, g: p.g + d, b: p.b + d, a: p.a }
+            }
+        }
+        .Vignette { amount, inner } => {
+            let cx = w.to_f32() / 2.0
+            let cy = h.to_f32() / 2.0
+            each_pixel(mut c) { i, p =>
+                let dx = ((i / 4 % w).to_f32() + 0.5 - cx) / cx
+                let dy = ((i / 4 / w).to_f32() + 0.5 - cy) / cy
+                let out = std.f32.hypot(dx, dy) / 1.4142135
+                let k = 1.0 - amount * smoothstep(inner, 1.0, out)
+                Pixel { r: p.r * k, g: p.g * k, b: p.b * k, a: p.a }
+            }
+        }
+        .Displace { texture, amount } => {
+            let from = Canvas { width: c.width, height: c.height, px: c.px.clone() }
+            each_pixel(mut c) { i, _ =>
+                let x = (i / 4 % w).to_f32() + 0.5
+                let y = (i / 4 / w).to_f32() + 0.5
+                let dx = texture.value(x / scale, y / scale, 1.0 / scale) - 0.5
+                let dy = texture.value(x / scale + 517.3, y / scale - 291.7, 1.0 / scale) - 0.5
+                bilinear(from, x + dx * 2.0 * amount * scale, y + dy * 2.0 * amount * scale)
+            }
+        }
+    }
+}
+
+/// Rewrites every pixel; the result is clamped to a valid premultiplied value.
+@inline
+priv fn each_pixel(mut c: Canvas, f: (u64, Pixel) -> Pixel) {
+    let i: u64 = 0
+    while i < c.px.len() {
+        let p = f(i, Pixel { r: c.px[i], g: c.px[i + 1], b: c.px[i + 2], a: c.px[i + 3] })
+        let a = unit(p.a)
+        c.px[i] = std.f32.clamp(p.r, 0.0, a)
+        c.px[i + 1] = std.f32.clamp(p.g, 0.0, a)
+        c.px[i + 2] = std.f32.clamp(p.b, 0.0, a)
+        c.px[i + 3] = a
+        i += 4
+    }
+}
+
+priv fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
+    let t = unit((x - from) / std.f32.max(to - from, 1e-6))
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The canvas at a pixel-space point, interpolated; transparent outside.
+priv fn bilinear(c: Canvas, x: f32, y: f32) -> Pixel {
+    let fx = x - 0.5
+    let fy = y - 0.5
+    let x0 = fx.floor()
+    let y0 = fy.floor()
+    let out = Pixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    for corner in 0..4u32 {
+        let px = x0 + (corner % 2).to_f32()
+        let py = y0 + (corner / 2).to_f32()
+        if px < 0.0 || py < 0.0 || px >= c.width.to_f32() || py >= c.height.to_f32() { continue }
+        let k = (1.0 - (fx - px).abs()) * (1.0 - (fy - py).abs())
+        let i = (py.to_u64() * c.width.to_u64() + px.to_u64()) * 4
+        out = Pixel { r: out.r + c.px[i] * k, g: out.g + c.px[i + 1] * k, b: out.b + c.px[i + 2] * k, a: out.a + c.px[i + 3] * k }
+    }
+    out
+}
+
+priv fn motion_blur(mut c: Canvas, length: f32, angle: f32) {
+    let steps = std.f32.clamp(length.ceil(), 1.0, 1024.0).to_u32()
+    let (s, k) = radians(angle).sin_cos()
+    let from = Canvas { width: c.width, height: c.height, px: c.px.clone() }
+    let w = c.width.to_u64()
+    each_pixel(mut c) { i, _ =>
+        let x = (i / 4 % w).to_f32() + 0.5
+        let y = (i / 4 / w).to_f32() + 0.5
+        let sum = Pixel { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+        for j in 0..steps {
+            let t = ((j.to_f32() + 0.5) / steps.to_f32() - 0.5) * length
+            let p = bilinear(from, x + t * k, y + t * s)
+            sum = Pixel { r: sum.r + p.r, g: sum.g + p.g, b: sum.b + p.b, a: sum.a + p.a }
+        }
+        let n = 1.0 / steps.to_f32()
+        Pixel { r: sum.r * n, g: sum.g * n, b: sum.b * n, a: sum.a * n }
+    }
+}
+
+/// The layer's alpha moved by `(dx, dy)`, or one minus it.
+priv fn shifted_alpha(c: Canvas, dx: f32, dy: f32, invert: bool) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(c.px.len() / 4)
+    let whole = dx == dx.floor() && dy == dy.floor()
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let sx = x.to_f32() - dx
+            let sy = y.to_f32() - dy
+            let inside = sx >= 0.0 && sy >= 0.0 && sx < c.width.to_f32() && sy < c.height.to_f32()
+            let a = if whole {
+                if inside { c.px[c.offset(sx.to_u32(), sy.to_u32()) + 3] } else { 0.0 }
+            } else {
+                bilinear(c, sx + 0.5, sy + 0.5).a
+            }
+            out.push(if invert { 1.0 - a } else { a })
+        }
+    }
+    out
+}
+
+priv fn paint_under(mut c: Canvas, shade: [f32], color: Color, strength: f32) {
+    let ink = premultiply(color)
+    each_pixel(mut c) { i, p =>
+        composite(scale_pixel(ink, unit(shade[i / 4] * strength)), p, 1.0, .Normal)
+    }
+}
+
+priv fn paint_inside(mut c: Canvas, shade: [f32], color: Color, strength: f32) {
+    each_pixel(mut c) { i, p =>
+        // Source-atop: tints what exists and leaves the layer's own alpha alone.
+        let k = unit(shade[i / 4] * strength) * color.a
+        Pixel { r: p.r + (color.r * p.a - p.r) * k, g: p.g + (color.g * p.a - p.g) * k, b: p.b + (color.b * p.a - p.b) * k, a: p.a }
+    }
+}
+
+priv fn scale_pixel(p: Pixel, k: f32) -> Pixel { Pixel { r: p.r * k, g: p.g * k, b: p.b * k, a: p.a * k } }

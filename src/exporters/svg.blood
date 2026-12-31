@@ -1,0 +1,111 @@
+namespace visual
+
+/// The scene as an SVG document, with text as outlines so that it needs no fonts.
+///
+/// SVG carries shapes, text, solid, linear and radial paints, and groups with transforms,
+/// opacity, blend modes and clips. Anything else fails with `NotInSvg` and names the feature:
+/// a file that silently lacked its shadows would be worse than none.
+pub fn Scene.to_svg(s: Scene) -> str fails { Error } {
+    let w = SvgWriter { defs: "", body: "", next: 0 }
+    svg_nodes(mut w, s.nodes)?
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${s.width}\" height=\"${s.height}\" viewBox=\"0 0 ${s.width} ${s.height}\">\n<defs>\n${w.defs}</defs>\n${w.body}</svg>\n"
+}
+
+pub fn Scene.save_svg(s: Scene, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(s.to_svg()?))?
+}
+
+priv struct SvgWriter { defs: str, body: str, next: u32 }
+
+priv fn svg_nodes(mut w: SvgWriter, nodes: [Node]) fails { Error } {
+    for node in nodes {
+        match node {
+            .Shape { path, paint, rule, blend } => {
+                let fill = svg_paint(mut w, paint)?
+                let winding = if rule == .EvenOdd { " fill-rule=\"evenodd\"" } else { "" }
+                w.body.push("<path d=\"${svg_data(path)}\"$fill$winding${svg_blend(blend)}/>\n")
+            }
+            .Text { label, path, paint } => {
+                let fill = svg_paint(mut w, paint)?
+                w.body.push("<path aria-label=\"${svg_escape(label)}\" d=\"${svg_data(path)}\"$fill/>\n")
+            }
+            .Picture { .. } => fail .NotInSvg { feature: "pictures" }
+            .Backdrop { .. } => fail .NotInSvg { feature: "backdrop blur" }
+            .Group { layer, children } => {
+                if !layer.effects.is_empty() { fail .NotInSvg { feature: "effects" } }
+                if layer.mask.is_some() { fail .NotInSvg { feature: "gradient masks" } }
+                let t = layer.transform
+                let open = "<g transform=\"matrix(${t.a} ${t.b} ${t.c} ${t.d} ${t.e} ${t.f})\" opacity=\"${layer.opacity}\"${svg_blend(layer.blend)}"
+                if layer.clip is .Some(path) {
+                    w.next += 1
+                    w.defs.push("<clipPath id=\"c${w.next}\"><path d=\"${svg_data(path)}\"/></clipPath>\n")
+                    open.push(" clip-path=\"url(#c${w.next})\"")
+                }
+                w.body.push("$open>\n")
+                svg_nodes(mut w, children)?
+                w.body.push("</g>\n")
+            }
+        }
+    }
+}
+
+priv fn svg_paint(mut w: SvgWriter, paint: Paint) -> str fails { Error } {
+    match paint {
+        .Solid(c) => " fill=\"${svg_color(c)}\" fill-opacity=\"${c.a}\""
+        .Linear { from, to, stops, mix } => {
+            svg_gradient(mut w, "linearGradient", "x1=\"${from.x}\" y1=\"${from.y}\" x2=\"${to.x}\" y2=\"${to.y}\"", stops, mix)?
+        }
+        .Radial { center, radius, focus, stops, mix } => {
+            svg_gradient(mut w, "radialGradient", "cx=\"${center.x}\" cy=\"${center.y}\" r=\"$radius\" fx=\"${focus.x}\" fy=\"${focus.y}\"", stops, mix)?
+        }
+        .Conic { .. } => fail .NotInSvg { feature: "conic gradients" }
+        .Textured { .. } => fail .NotInSvg { feature: "textures" }
+    }
+}
+
+priv fn svg_gradient(mut w: SvgWriter, element: str, shape: str, stops: [Stop], mix: Mix) -> str fails { Error } {
+    if mix != .Srgb { fail .NotInSvg { feature: "gradients mixed in Linear or Oklab" } }
+    w.next += 1
+    w.defs.push("<$element id=\"g${w.next}\" gradientUnits=\"userSpaceOnUse\" $shape>")
+    for s in stops { w.defs.push("<stop offset=\"${s.at}\" stop-color=\"${svg_color(s.color)}\" stop-opacity=\"${s.color.a}\"/>") }
+    w.defs.push("</$element>\n")
+    " fill=\"url(#g${w.next})\""
+}
+
+priv fn svg_blend(b: Blend) -> str {
+    let name = match b {
+        .Normal => return ""
+        .Multiply => "multiply"
+        .Screen => "screen"
+        .Overlay => "overlay"
+        .SoftLight => "soft-light"
+        .HardLight => "hard-light"
+        .Difference => "difference"
+        .Darken => "darken"
+        .Lighten => "lighten"
+        .ColorDodge => "color-dodge"
+        .ColorBurn => "color-burn"
+        .Add => "plus-lighter"
+    }
+    " style=\"mix-blend-mode:$name\""
+}
+
+priv fn svg_color(c: Color) -> str {
+    "rgb(${(c.r * 255.0).round().to_u32()},${(c.g * 255.0).round().to_u32()},${(c.b * 255.0).round().to_u32()})"
+}
+
+priv fn svg_data(p: Path) -> str {
+    let out = ""
+    for s in p.segments() {
+        out.push(match s {
+            .Move(a) => "M${a.x} ${a.y}"
+            .Line(a) => "L${a.x} ${a.y}"
+            .Quad(c, a) => "Q${c.x} ${c.y} ${a.x} ${a.y}"
+            .Cubic(c, d, a) => "C${c.x} ${c.y} ${d.x} ${d.y} ${a.x} ${a.y}"
+            .Close => "Z"
+        })
+    }
+    out
+}
+
+priv fn svg_escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;") }

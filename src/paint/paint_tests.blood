@@ -1,0 +1,73 @@
+namespace visual
+
+priv fn same(a: Pixel, b: Pixel, eps: f32) -> bool {
+    (a.r - b.r).abs() < eps && (a.g - b.g).abs() < eps && (a.b - b.b).abs() < eps && (a.a - b.a).abs() < eps
+}
+
+priv fn solid(r: f32, g: f32, b: f32, a: f32) -> Pixel { premultiply(Color.rgba(r, g, b, a)) }
+
+/// Dither moves a sample by at most half of an 8-bit level.
+const LEVEL: f32 = 0.0041
+
+test "gradients hit their stops and interpolate between them" {
+    let s = shader_of(Paint.linear(Point.at(0.5, 0.0), Point.at(100.5, 0.0), hex_stops(["#000000", "#FFFFFF"])?), Transform {})
+    assert same(shade(s, 0, 7), solid(0.0, 0.0, 0.0, 1.0), LEVEL)
+    assert same(shade(s, 25, 7), solid(0.25, 0.25, 0.25, 1.0), LEVEL)
+    assert same(shade(s, 100, 7), solid(1.0, 1.0, 1.0, 1.0), LEVEL)
+    assert same(shade(s, 900, 7), solid(1.0, 1.0, 1.0, 1.0), LEVEL)
+    let r = shader_of(Paint.radial(Point.at(50.5, 50.5), 40.0, hex_stops(["#FF0000", "#0000FF"])?), Transform {})
+    assert same(shade(r, 70, 50), solid(0.5, 0.0, 0.5, 1.0), LEVEL)
+    let c = shader_of(Paint.conic(Point.at(50.5, 50.5), 0.0, hex_stops(["#000000", "#FFFFFF"])?), Transform {})
+    assert same(shade(c, 50, 80), solid(0.25, 0.25, 0.25, 1.0), LEVEL)
+}
+
+test "a fade to transparent keeps its colour" {
+    let s = shader_of(Paint.linear(Point.at(0.5, 0.0), Point.at(100.5, 0.0), hex_stops(["#FF0000", "#00000000"])?), Transform {})
+    assert same(shade(s, 50, 0), Pixel { r: 0.5, g: 0.0, b: 0.0, a: 0.5 }, LEVEL)
+}
+
+test "gradients follow the transform" {
+    let paint = Paint.linear(Point.at(0.0, 0.0), Point.at(10.0, 0.0), hex_stops(["#000000", "#FFFFFF"])?)
+    let s = shader_of(paint, Transform.scale_by(10.0, 10.0).translate(200.0, 0.0))
+    assert same(shade(s, 249, 3), solid(0.495, 0.495, 0.495, 1.0), LEVEL)
+}
+
+test "Oklab round-trips and keeps blue to yellow bright" {
+    let c = Color.hex("#3A7BD5")?
+    let l = to_mix(c, .Oklab)
+    let back = from_mix(l, .Oklab)
+    assert (back.0 - c.r).abs() < 0.001 && (back.1 - c.g).abs() < 0.001 && (back.2 - c.b).abs() < 0.001
+    let mid = Color.hex("#0000FF")?.mix(Color.hex("#FFFF00")?, 0.5)
+    assert mid.g > 0.6
+}
+
+test "hue models match known colours" {
+    assert Color.hsl(210.0, 1.0, 0.5).to_hsl().0.round() == 210.0
+    let green = premultiply(Color.hsv(120.0, 1.0, 1.0))
+    assert same(green, solid(0.0, 1.0, 0.0, 1.0), 1e-5)
+    assert same(premultiply(Color.hsl(-120.0, 1.0, 0.5)), solid(0.0, 0.0, 1.0, 1.0), 1e-5)
+    assert (Color.gray(1.0).contrast(Color.gray(0.0)) - 21.0).abs() < 0.01
+}
+
+test "blend modes match the W3C formulas on opaque colours" {
+    let below = solid(0.8, 0.4, 0.1, 1.0)
+    let above = solid(0.5, 0.25, 0.9, 1.0)
+    assert same(composite(below, above, 1.0, .Multiply), solid(0.4, 0.1, 0.09, 1.0), 1e-5)
+    assert same(composite(below, above, 1.0, .Screen), solid(0.9, 0.55, 0.91, 1.0), 1e-5)
+    assert same(composite(below, above, 1.0, .Difference), solid(0.3, 0.15, 0.8, 1.0), 1e-5)
+    assert same(composite(below, above, 1.0, .Overlay), solid(0.8, 0.2, 0.18, 1.0), 1e-5)
+    assert same(composite(below, above, 1.0, .HardLight), solid(0.8, 0.2, 0.82, 1.0), 1e-5)
+    assert same(composite(below, solid(0.5, 0.5, 0.5, 1.0), 1.0, .SoftLight), below, 1e-5)
+}
+
+test "every blend mode shows the plain source on nothing, and nothing leaves the backdrop" {
+    let source = solid(0.2, 0.6, 0.9, 0.7)
+    let below = solid(0.9, 0.1, 0.3, 0.6)
+    let none = solid(0.0, 0.0, 0.0, 0.0)
+    for b in [Blend.Normal, .Multiply, .Screen, .Overlay, .SoftLight, .HardLight, .Difference, .Darken, .Lighten, .ColorDodge, .ColorBurn, .Add] {
+        assert same(composite(none, source, 1.0, b), source, 1e-5)
+        assert same(composite(below, source, 0.0, b), below, 1e-5)
+        let mixed = composite(below, source, 1.0, b)
+        assert mixed.r <= mixed.a + 1e-5 && mixed.g <= mixed.a + 1e-5 && mixed.b <= mixed.a + 1e-5 && mixed.a <= 1.0
+    }
+}

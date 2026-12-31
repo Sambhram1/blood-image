@@ -1,0 +1,75 @@
+namespace photon_gpu
+
+priv fn v(x: f32, y: f32, z: f32) -> photon.V3 { photon.v3(x, y, z) }
+
+/// Every kind of surface, light and shape in one small world.
+priv fn mixture() -> photon.World {
+    let w = photon.World.new()
+    let floor = w.material(photon.Material { base: .Checker { a: v(0.7, 0.7, 0.7), b: v(0.2, 0.25, 0.3), size: 0.8 }, roughness: 0.4 })
+    w.add("floor", photon.Mesh.quad(v(-9.0, 0.0, 9.0), v(18.0, 0.0, 0.0), v(0.0, 0.0, -18.0)), floor, photon.Place {})
+    let kinds = [
+        photon.Material.metal(v(0.9, 0.6, 0.3), 0.3)
+        photon.Material.glass(v(0.8, 0.95, 0.9), 1.5)
+        photon.Material { base: .Plain(v(0.8, 0.45, 0.35)), roughness: 0.4, coat: 0.6, flesh: v(0.3, 0.12, 0.06) }
+        photon.Material { base: .Marble { base: v(0.9, 0.9, 0.9), vein: v(0.2, 0.2, 0.3), scale: 0.5 }, roughness: 0.2, bump: 0.2 }
+        photon.Material { base: .Mottled { a: v(0.2, 0.5, 0.2), b: v(0.6, 0.7, 0.2), scale: 0.3 }, smudges: 0.3, thin: 0.4 }
+        photon.Material { base: .Wood { early: v(0.7, 0.5, 0.3), late: v(0.4, 0.2, 0.1), scale: 0.6 }, coat: 1.0 }
+    ]
+    for i in 0..kinds.len() {
+        let id = w.material(kinds[i].clone())
+        w.ball("ball", v(-2.5 + (i % 3).to_f32() * 2.5, 0.8, -1.2 + (i / 3).to_f32() * 2.4), 0.8, id)
+    }
+    for i in 0..400u32 {
+        let x = (i % 20).to_f32() * 0.05 - 0.5
+        let z = (i / 20).to_f32() * 0.05 + 2.4
+        w.hair([v(x, 0.0, z), v(x + 0.03, 0.3, z), v(x + 0.12, 0.55, z + 0.05)], 0.012, 0.003, v(0.7, 0.4, 0.2), v(0.8, 0.6, 0.4))
+    }
+    w.softbox(v(-3.0, 5.0, 3.0), v(0.0, 0.0, 0.0), 2.0, 2.0, v(9.0, 9.0, 9.0))
+    w.sky = photon.Sky { zenith: v(0.2, 0.3, 0.5), horizon: v(0.4, 0.4, 0.4), ground: v(0.1, 0.1, 0.1), sun: .Some(photon.Sun { towards: v(0.5, 0.8, 0.2), strength: v(2.0, 1.8, 1.4) }) }
+    w.haze = .Some(photon.Haze { color: v(0.5, 0.5, 0.6), half: 60.0 })
+    w.camera = photon.Camera { at: v(0.0, 2.8, 8.0), look_at: v(0.0, 0.7, 0.4), focal_mm: 45.0, f_stop: 4.0 }
+    w
+}
+
+/// A mean over blocks of 8 x 8 pixels, so that single paths that rounding sends elsewhere even out.
+priv fn blocks(f: photon.Film) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for by in 0..(f.height / 8).to_u64() {
+        for bx in 0..(f.width / 8).to_u64() {
+            for c in 0..3u32 {
+                let sum: f32 = 0.0
+                for i in 0..64u64 {
+                    let p = f.px[(by * 8 + i / 8) * f.width.to_u64() + bx * 8 + i % 8]
+                    sum += if c == 0 { p.x } else if c == 1 { p.y } else { p.z }
+                }
+                out.push(sum / 64.0)
+            }
+        }
+    }
+    out
+}
+
+test "the graphics card and the processor make the same picture" {
+    let w = mixture()
+    let options = photon.RenderOptions { width: 96, height: 72, samples: 128 }
+    provide { std.tasks.PoolTasks, std.Unsafe, Library, Cl } {
+        let shot = render(w, options) catch {
+            // A computer without a graphics card has nothing to compare.
+            Trouble.NoDevice(_) => return
+            e => {
+                assert("$e" == "")
+                return
+            }
+        }
+        let a = blocks(shot.film)
+        let b = blocks(w.render(options))
+        let (sum_a, sum_b, apart): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        for i in 0..a.len() {
+            sum_a += a[i]
+            sum_b += b[i]
+            apart += (a[i] - b[i]).abs()
+        }
+        assert((sum_a / sum_b - 1.0).abs() < 0.005)
+        assert(apart / sum_b < 0.02)
+    }
+}

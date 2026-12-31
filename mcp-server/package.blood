@@ -1,0 +1,12 @@
+Package {
+    name: "blood_visual_mcp"
+    version: "0.1.0"
+    entry: "blood_visual_mcp.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "studio", source: .Path { path: "../studio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "visual", source: .Path { path: ".." }, caps: [.Fs, .Stdio] }
+    ]
+}
