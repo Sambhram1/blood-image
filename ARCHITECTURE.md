@@ -1,6 +1,6 @@
 # Architecture
 
-`visual` (repository root) is the 2D engine, described in [docs/architecture.md](docs/architecture.md). `photon` is the physically based 3D renderer. `scenes` holds pictures made with it.
+`visual` (repository root) is the 2D engine, described in [docs/architecture.md](docs/architecture.md). `photon` is the physically based 3D renderer. `photon_gpu` runs the same path tracer on a graphics card through OpenCL. `scenes` holds pictures made with it.
 
 ```text
 scene code -> World -> inspect -> preview (depth buffer)
@@ -19,6 +19,7 @@ scene code -> World -> inspect -> preview (depth buffer)
 | `camera.blood` | Thin-lens camera and the rasterized preview |
 | `scatter.blood` | How surfaces reflect, scatter and refract |
 | `trace.blood` | Following light paths |
+| `parcel.blood` | The world as flat arrays, for `photon_gpu` |
 | `denoise.blood` | Removing grain without a learned model |
 | `film.blood` | Exposure, tone curve, OpenEXR |
 
@@ -34,6 +35,7 @@ Rules that hold everywhere:
 ```text
 blood test --release -k photon
 blood build scenes.perfume.main -o out/perfume.exe
+PHOTON=cpu ./out/perfume.exe 16 0.5   # without the graphics card
 ./out/perfume.exe 16 0.5     # quick look: 16 samples at half size
 ./out/perfume.exe 400 1 0.02 # final: up to 400 samples, stopping at 2% error
 ```

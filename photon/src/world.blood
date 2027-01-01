@@ -182,7 +182,7 @@ pub fn World.size(w: World) -> u64 { w.tris.len() + w.balls.len() + w.hairs.len(
 fn World.first_along(w: World, o: V3, d: V3) -> Hit {
     let best = Hit { t: std.f32.INFINITY, prim: NOTHING, u: 0.0, v: 0.0 }
     let all = flat_list(w)
-    for i in 0..all.order.len() { meet(all.shapes[i], all.order[i], w.tris.len().to_u32(), (w.tris.len() + w.balls.len()).to_u32(), o, d, 0.0, mut best) }
+    for i in 0..all.order.len() { meet(all.shapes[i], all.order[i], w.tris.len().to_u32(), (w.tris.len() + w.balls.len()).to_u32(), o, d, 0.0, NOTHING, mut best) }
     best
 }
 

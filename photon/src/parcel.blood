@@ -5,8 +5,8 @@ namespace photon
 /// written below; `photon_gpu` reads them with structs of the same shape.
 pub struct Parcel {
     pub settings: Vec<f32>
-    pub bounds: Vec<f32>
-    pub children: Vec<u32>
+    /// 28 words per node of the tree: see `packed_nodes`.
+    pub nodes: Vec<u32>
     pub order: Vec<u32>
     pub shapes: Vec<f32>
     /// Per triangle: three normals, material, panel.
@@ -90,7 +90,57 @@ pub fn World.parcel(w: World, options: RenderOptions) -> Parcel needs { std.task
         kept.push(t.0)
         kept.push(t.1)
     }
-    Parcel { settings: s, bounds: tree.bounds.clone(), children: tree.children.clone(), order: tree.order.clone(), shapes, shades, balls: [b.material for b in w.balls], hairs, materials, panels, pictures, texels, kept, width: options.width, height: options.height, samples: options.samples, exposure: w.camera.exposure }
+    Parcel { settings: s, nodes: packed_nodes(tree), order: tree.order.clone(), shapes, shades, balls: [b.material for b in w.balls], hairs, materials, panels, pictures, texels, kept, width: options.width, height: options.height, samples: options.samples, exposure: w.camera.exposure }
+}
+
+/// The tree at half its size, for memory that is slower than the arithmetic. A node's corner and its
+/// step along each axis come first (6 numbers, 2 unused), then its children's boxes in whole steps,
+/// one byte each in the order of `Bvh.bounds`, then the children. Boxes only ever grow by rounding.
+fn packed_nodes(tree: Bvh) -> Vec<u32> {
+    let n = tree.children.len() / 8
+    let out: Vec<u32> = Vec.with_capacity(n * NODE_WORDS)
+    for i in 0..n {
+        let corner: [f32; 3] = [0.0; 3]
+        let step: [f32; 3] = [0.0; 3]
+        let bytes: [u32; 12] = [0; 12]
+        for axis in 0..3u64 {
+            let at = i * 48 + axis * 16
+            let (lo, hi) = (std.f32.INFINITY, -std.f32.INFINITY)
+            for k in 0..8u64 {
+                // An unused child is an inside-out box.
+                if tree.bounds[at + k] > tree.bounds[at + 8 + k] { continue }
+                lo = std.f32.min(lo, tree.bounds[at + k])
+                hi = std.f32.max(hi, tree.bounds[at + 8 + k])
+            }
+            corner[axis] = lo
+            // The two spare steps leave room for rounding at both ends.
+            step[axis] = std.f32.max((hi - lo) / 253.0, std.f32.max(lo.abs(), hi.abs()) * 2.4e-7 + 1e-30)
+            for k in 0..8u64 {
+                let (from, to) = (tree.bounds[at + k], tree.bounds[at + 8 + k])
+                let (a, b) = if from > to { (255u32, 0u32) } else { fitted(lo, step[axis], from, to) }
+                bytes[axis * 4 + k / 4] = bytes[axis * 4 + k / 4] | (a << ((k % 4) * 8).to_u32())
+                bytes[axis * 4 + 2 + k / 4] = bytes[axis * 4 + 2 + k / 4] | (b << ((k % 4) * 8).to_u32())
+            }
+        }
+        for v in corner { out.push(std.f32.to_bits(v)) }
+        for v in step { out.push(std.f32.to_bits(v)) }
+        out.push(0)
+        out.push(0)
+        for v in bytes { out.push(v) }
+        for k in 0..8u64 { out.push(tree.children[i * 8 + k]) }
+    }
+    out
+}
+
+pub const NODE_WORDS: u64 = 28
+
+/// The tightest whole steps around `from..to`, checked with the sum that the renderer will do.
+priv fn fitted(corner: f32, step: f32, from: f32, to: f32) -> (u32, u32) {
+    let a = std.f32.clamp(((from - corner) / step).floor(), 0.0, 255.0).to_u32()
+    let b = std.f32.clamp(((to - corner) / step).ceil(), 0.0, 255.0).to_u32()
+    while a > 0 && corner + a.to_f32() * step > from { a -= 1 }
+    while b < 255 && corner + b.to_f32() * step < to { b += 1 }
+    (a, b)
 }
 
 /// 33 numbers: kind, seed or picture, scale, then four colours or directions, then the rest.

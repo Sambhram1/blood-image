@@ -276,23 +276,27 @@ fn Bvh.add_node(mut b: Bvh) -> u32 {
 priv fn safe_inverse(v: f32) -> f32 { if v.abs() < 1e-12 { if v < 0.0 { -1e12 } else { 1e12 } } else { 1.0 / v } }
 
 /// The nearest thing between `near` and `far` along the ray.
-fn Bvh.hit(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32) -> Hit { b.search(w, o, d, near, far, false) }
+fn Bvh.hit(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32) -> Hit { b.search(w, o, d, near, far, false, NOTHING) }
 
-/// Whether anything lies between `near` and `far`.
-fn Bvh.blocked(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32) -> bool { b.search(w, o, d, near, far, true).prim != NOTHING }
+/// The same for a ray that leaves hair piece `left`, which it cannot meet again; nor its
+/// neighbours in the list, normally the same hair. `NOTHING` for other rays.
+fn Bvh.hit_from(b: Bvh, w: World, o: V3, d: V3, left: u32) -> Hit { b.search(w, o, d, 0.0, std.f32.INFINITY, false, left) }
+
+/// Whether anything but the hair piece `left` lies nearer than `far`.
+fn Bvh.blocked(b: Bvh, w: World, o: V3, d: V3, far: f32, left: u32) -> bool { b.search(w, o, d, 0.0, far, true, left).prim != NOTHING }
 
 /// The nearest triangle or ball closer than `far`; hair does not count. For light below skin.
 fn Bvh.solid(b: Bvh, w: World, o: V3, d: V3, far: f32) -> Hit {
     let near: f32 = 0.0
     while true {
-        let h = b.search(w, o, d, near, far, false)
+        let h = b.search(w, o, d, near, far, false, NOTHING)
         if h.prim == NOTHING || h.prim.to_u64() < w.tris.len() + w.balls.len() { return h }
         near = std.f32.max(h.t, near + 1e-6)
     }
     Hit { t: far, prim: NOTHING, u: 0.0, v: 0.0 }
 }
 
-priv fn Bvh.search(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32, any: bool) -> Hit {
+priv fn Bvh.search(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32, any: bool, left: u32) -> Hit {
     let best = Hit { t: far, prim: NOTHING, u: 0.0, v: 0.0 }
     if b.order.is_empty() { return best }
     let triangles = w.tris.len().to_u32()
@@ -355,7 +359,7 @@ priv fn Bvh.search(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32, any: boo
             }
         } else {
             let first = (at & 0x07FFFFFF).to_u64()
-            for i in first..first + ((at >> LEAF_SHIFT) & 15).to_u64() { meet(b.shapes[i], b.order[i], triangles, solids, o, d, near, mut best) }
+            for i in first..first + ((at >> LEAF_SHIFT) & 15).to_u64() { meet(b.shapes[i], b.order[i], triangles, solids, o, d, near, left, mut best) }
             if any && best.prim != NOTHING { return best }
         }
         while true {
@@ -370,10 +374,11 @@ priv fn Bvh.search(b: Bvh, w: World, o: V3, d: V3, near: f32, far: f32, any: boo
 
 /// Tests one shape and keeps it in `best` if it is nearer.
 @inline
-priv fn meet(s: [f32; 9], prim: u32, triangles: u32, solids: u32, o: V3, d: V3, near: f32, mut best: Hit) {
+priv fn meet(s: [f32; 9], prim: u32, triangles: u32, solids: u32, o: V3, d: V3, near: f32, left: u32, mut best: Hit) {
     let a = v3(s[0], s[1], s[2])
     let e1 = v3(s[3], s[4], s[5])
     if prim >= solids {
+        if left != NOTHING && prim + 1 >= left && prim <= left + 1 { return }
         let f = o.sub(a)
         let along = d.dot(e1)
         let start = d.dot(f)

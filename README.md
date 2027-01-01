@@ -62,7 +62,9 @@ The server compiles and runs the code it receives. The compiler rejects drawings
 
 ## 3D rendering
 
-`photon` is a separate, physically based path tracer for photographic images; `scenes/src/perfume.blood` is a complete example. `scenes/src/tiger.blood` is a tiger in grass with about a million hairs. It has no people, cloth or GPU support yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for how to run it and [ROADMAP.md](ROADMAP.md) for what is missing.
+![A tiger resting in grass, rendered by photon from the code in scenes/src/tiger.blood](docs/images/tiger.jpg)
+
+`photon` is a separate, physically based path tracer for photographic images; `scenes/src/perfume.blood` is a complete example. `scenes/src/tiger.blood` is a tiger in grass with about a million hairs. It renders on the graphics card (Windows, OpenCL) or on all processor cores. It has no people or cloth yet. See [ARCHITECTURE.md](ARCHITECTURE.md) for how to run it and [ROADMAP.md](ROADMAP.md) for what is missing.
 
 ## Test
 
@@ -78,7 +80,7 @@ python tools/check_docs.py              # renders every sample in agent-skill/
 
 ## Limits
 
-- CPU only. See [the architecture document](docs/architecture.md) for how a GPU renderer would fit.
+- The 2D engine runs on the CPU only. See [the architecture document](docs/architecture.md) for how a GPU renderer would fit.
 - Fonts must be static TrueType files. CFF outlines (most `.otf`) and variable font instances do not work.
 - Text runs left to right with kerning. There are no ligatures, no Arabic or Indic shaping and no colour emoji.
 - SVG output covers shapes, text outlines, linear and radial gradients, groups and clips. It refuses scenes with effects, textures, masks or pictures.
@@ -86,4 +88,4 @@ python tools/check_docs.py              # renders every sample in agent-skill/
 
 ## Licences
 
-The bundled fonts use the SIL Open Font License; the texts are in `assets/fonts/`. "Visual Serif" is Playfair Display, renamed because its licence reserves the original name. The project itself has no licence yet.
+The bundled fonts use the SIL Open Font License; the texts are in `assets/fonts/`. "Visual Serif" is Playfair Display, renamed because its licence reserves the original name. The project itself is under the [MIT License](LICENSE).

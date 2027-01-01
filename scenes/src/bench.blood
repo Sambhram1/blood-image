@@ -1,0 +1,53 @@
+/// Scenes that another renderer can rebuild exactly, for comparing light and speed. The twin for
+/// Blender is `tools/bench_blender.py`; change both together.
+/// Arguments: `[samples] [scale] [tolerance] [scene]`, scene 0 `studio`, 1 `fur`, 2 `strand`.
+namespace scenes.bench
+
+priv fn p3(x: f32, y: f32, z: f32) -> photon.V3 { photon.v3(x, y, z) }
+
+priv fn world(scene: u32) -> photon.World {
+    let w = photon.World.new()
+    let grey = w.material(photon.Material { base: .Plain(p3(0.5, 0.5, 0.5)), ior: 1.0 })
+    w.add("floor", photon.Mesh.quad(p3(-20.0, 0.0, 20.0), p3(40.0, 0.0, 0.0), p3(0.0, 0.0, -40.0)), grey, photon.Place {})
+    if scene == 1 { coat(mut w, 150000) } else if scene == 2 {
+        let color = p3(0.7, 0.4, 0.15)
+        w.hair([p3(-3.0, 0.6, 0.0), p3(0.0, 1.35, 0.0), p3(3.0, 2.1, 0.0)], 0.3, 0.3, color, color)
+    } else {
+        let red = w.material(photon.Material { base: .Plain(p3(0.7, 0.15, 0.1)), ior: 1.0 })
+        w.ball("chalk", p3(-2.2, 1.0, 0.0), 1.0, red)
+        w.ball("metal", p3(0.0, 1.0, 0.0), 1.0, w.material(photon.Material.metal(p3(0.9, 0.7, 0.4), 0.3)))
+        w.ball("glass", p3(2.2, 1.0, 0.0), 1.0, w.material(photon.Material.glass(p3(1.0, 1.0, 1.0), 1.5)))
+    }
+    w.softbox(p3(-4.0, 6.0, 4.0), p3(0.0, 0.0, 0.0), 2.0, 2.0, p3(12.0, 12.0, 12.0))
+    let sky = p3(0.3, 0.3, 0.3)
+    w.sky = photon.Sky { zenith: sky, horizon: sky, ground: sky }
+    w.camera = photon.Camera { at: p3(0.0, 2.6, 9.0), look_at: p3(0.0, 1.0, 0.0), focal_mm: 45.0 }
+    w
+}
+
+/// A furry ball. The hairs follow from their number alone.
+priv fn coat(mut w: photon.World, count: u32) {
+    let skin = w.material(photon.Material { base: .Plain(p3(0.05, 0.03, 0.02)), ior: 1.0 })
+    let middle = p3(0.0, 1.5, 0.0)
+    w.ball("skin", middle, 1.2, skin)
+    for i in 0..count {
+        let up = 1.0 - (i.to_f32() * 2.0 + 1.0) / count.to_f32()
+        let turn = ((i.to_f64() * 0.6180339887498949) % 1.0).to_f32() * std.f32.TAU
+        let (s, c) = turn.sin_cos()
+        let wide = (1.0 - up * up).sqrt()
+        let n = p3(wide * c, up, wide * s)
+        let along = p3(0.0, -1.0, 0.0).add(n.scaled(up)).unit()
+        let root = middle.add(n.scaled(1.2))
+        let long = 0.22 + 0.1 * (i.to_f32() * 0.37).sin()
+        // Straight, because renderers bend a hair between its points in different ways.
+        let mid = root.add(n.scaled(long * 0.3)).add(along.scaled(long * 0.35))
+        let end = root.add(n.scaled(long * 0.6)).add(along.scaled(long * 0.7))
+        let color = p3(0.7, 0.4, 0.15)
+        w.hair([root, mid, end], 0.004, 0.004, color, color)
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { visual.Error, std.sys.IoError } {
+    let scene = scenes.number(3, 0.0).to_u32()
+    provide { std.tasks.PoolTasks, std.Unsafe, photon_gpu.Library, photon_gpu.Cl } { scenes.shoot(world(scene), if scene == 1 { "bench_fur" } else if scene == 2 { "bench_strand" } else { "bench_studio" }, 960, 540)? }
+}

@@ -22,7 +22,7 @@ extern service Cl {
     @indirect fn buffer_f32(fp: u64, context: u64, flags: u64, size: u64, @ptr data: [f32], mut error: i32) -> u64
     @indirect fn buffer_u32(fp: u64, context: u64, flags: u64, size: u64, @ptr data: [u32], mut error: i32) -> u64
     @indirect fn argument(fp: u64, kernel: u64, index: u32, size: u64, @ptr value: [u64]) -> i32
-    @indirect fn run(fp: u64, queue: u64, kernel: u64, axes: u32, @ptr offset: [u64], @ptr size: [u64], group: u64, waits: u32, wait_list: u64, event: u64) -> i32
+    @indirect fn run(fp: u64, queue: u64, kernel: u64, axes: u32, @ptr offset: [u64], @ptr size: [u64], @ptr group: [u64], waits: u32, wait_list: u64, event: u64) -> i32
     @indirect fn read_f32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [f32], waits: u32, wait_list: u64, event: u64) -> i32
     @indirect fn read_u32(fp: u64, queue: u64, buffer: u64, blocking: u32, offset: u64, size: u64, @ptr mut out: [u32], waits: u32, wait_list: u64, event: u64) -> i32
     @indirect fn finish(fp: u64, queue: u64) -> i32
@@ -39,7 +39,12 @@ pub enum Trouble {
 }
 
 /// A finished film and what made it.
-pub struct Shot { pub film: photon.Film, pub device: str, pub setup_ms: u64, pub render_ms: u64 }
+pub struct Shot {
+    pub film: photon.Film
+    pub device: str
+    /// Compiling the kernel, preparing the world, and copying it to the card.
+    pub compile_ms: u64, pub parcel_ms: u64, pub copy_ms: u64, pub render_ms: u64
+}
 
 priv const GPU: u64 = 4
 
@@ -152,34 +157,34 @@ priv fn Session.work(mut s: Session, w: photon.World, options: photon.RenderOpti
     done("clCreateCommandQueue", error)?
     let _ = s.keep("clReleaseCommandQueue", queue)?
     let kernel = s.compile(context, device)?
-
+    let t_compile = std.perf.now_ns()
     let p = w.parcel(options)
+    let t_parcel = std.perf.now_ns()
     let film: Vec<f32> = Vec.filled(p.width.to_u64() * p.height.to_u64() * photon.FILM_PARTS, 0.0)
     let make = address(lib, "clCreateBuffer")?
     // In the order of the kernel's arguments.
-    let slots: [u64; 15] = [0; 15]
-    for i in 0..15u64 {
+    let slots: [u64; 14] = [0; 14]
+    for i in 0..14u64 {
         slots[i] = match i {
             0 => floats(make, context, p.settings, READ_COPY)?
-            1 => floats(make, context, p.bounds, READ_COPY)?
-            2 => wholes(make, context, p.children, READ_COPY)?
-            3 => wholes(make, context, p.order, READ_COPY)?
-            4 => floats(make, context, p.shapes, READ_COPY)?
-            5 => floats(make, context, p.shades, READ_COPY)?
-            6 => wholes(make, context, p.balls, READ_COPY)?
-            7 => floats(make, context, p.hairs, READ_COPY)?
-            8 => floats(make, context, p.materials, READ_COPY)?
-            9 => floats(make, context, p.panels, READ_COPY)?
-            10 => wholes(make, context, p.pictures, READ_COPY)?
-            11 => floats(make, context, p.texels, READ_COPY)?
-            12 => floats(make, context, p.kept, READ_COPY)?
-            13 => floats(make, context, film, WRITE_COPY)?
+            1 => wholes(make, context, p.nodes, READ_COPY)?
+            2 => wholes(make, context, p.order, READ_COPY)?
+            3 => floats(make, context, p.shapes, READ_COPY)?
+            4 => floats(make, context, p.shades, READ_COPY)?
+            5 => wholes(make, context, p.balls, READ_COPY)?
+            6 => floats(make, context, p.hairs, READ_COPY)?
+            7 => floats(make, context, p.materials, READ_COPY)?
+            8 => floats(make, context, p.panels, READ_COPY)?
+            9 => wholes(make, context, p.pictures, READ_COPY)?
+            10 => floats(make, context, p.texels, READ_COPY)?
+            11 => floats(make, context, p.kept, READ_COPY)?
+            12 => floats(make, context, film, WRITE_COPY)?
             _ => wholes(make, context, [0], WRITE_COPY)?
         }
         let _ = s.keep("clReleaseMemObject", slots[i])?
     }
     let set = address(lib, "clSetKernelArg")?
-    for i in 0..15u64 { done("clSetKernelArg", Cl.argument(set, kernel, i.to_u32(), 8, [slots[i]]))? }
+    for i in 0..14u64 { done("clSetKernelArg", Cl.argument(set, kernel, i.to_u32(), 8, [slots[i]]))? }
 
     let t1 = std.perf.now_ns()
     let start = address(lib, "clEnqueueNDRangeKernel")?
@@ -189,27 +194,28 @@ priv fn Session.work(mut s: Session, w: photon.World, options: photon.RenderOpti
     let rows: u64 = 8
     while first < p.samples {
         let last = std.num.min(first + PASS, p.samples)
-        done("clSetKernelArg", Cl.argument(set, kernel, 15, 4, [first.to_u64()]))?
-        done("clSetKernelArg", Cl.argument(set, kernel, 16, 4, [last.to_u64()]))?
+        done("clSetKernelArg", Cl.argument(set, kernel, 14, 4, [first.to_u64()]))?
+        done("clSetKernelArg", Cl.argument(set, kernel, 15, 4, [last.to_u64()]))?
         let y: u64 = 0
         while y < p.height.to_u64() {
-            let n = std.num.min(rows, p.height.to_u64() - y)
+            // Whole 8 x 8 tiles: neighbours meet similar things, which keeps a card's lanes together.
+            let n = std.num.min(rows, (p.height.to_u64() - y + 7) / 8 * 8)
             let before = std.perf.now_ns()
-            done("clEnqueueNDRangeKernel", Cl.run(start, queue, kernel, 2, [0, y], [p.width.to_u64(), n], 0, 0, 0, 0))?
+            done("clEnqueueNDRangeKernel", Cl.run(start, queue, kernel, 2, [0, y], [(p.width.to_u64() + 7) / 8 * 8, n], [8, 8], 0, 0, 0))?
             done("clFinish", Cl.finish(wait, queue))?
             y += n
             // Aim at an even time per slice, but grow with care: the next rows may be harder.
             let took = std.num.max((std.perf.now_ns() - before) / 1_000_000, 1)
-            rows = std.num.max(std.num.min(rows * SLICE_MS / took, rows * 2), 1)
+            rows = std.num.max(std.num.min(rows * SLICE_MS / took, rows * 2) / 8 * 8, 8)
         }
         first = last
     }
     let trouble: [u32; 1] = [0]
-    done("clEnqueueReadBuffer", Cl.read_u32(read, queue, slots[14], 1, 0, 4, mut trouble, 0, 0, 0))?
+    done("clEnqueueReadBuffer", Cl.read_u32(read, queue, slots[13], 1, 0, 4, mut trouble, 0, 0, 0))?
     if trouble[0] != 0 { fail Trouble.Compile("the scene's tree is too deep for the card; use World.render") }
-    done("clEnqueueReadBuffer", Cl.read_f32(read, queue, slots[13], 1, 0, film.len() * 4, mut film, 0, 0, 0))?
+    done("clEnqueueReadBuffer", Cl.read_f32(read, queue, slots[12], 1, 0, film.len() * 4, mut film, 0, 0, 0))?
     let t2 = std.perf.now_ns()
-    Shot { film: photon.Film.from_parts(p.width, p.height, p.exposure, film), device: name, setup_ms: (t1 - t0) / 1_000_000, render_ms: (t2 - t1) / 1_000_000 }
+    Shot { film: photon.Film.from_parts(p.width, p.height, p.exposure, film), device: name, compile_ms: (t_compile - t0) / 1_000_000, parcel_ms: (t_parcel - t_compile) / 1_000_000, copy_ms: (t1 - t_parcel) / 1_000_000, render_ms: (t2 - t1) / 1_000_000 }
 }
 
 priv fn Session.compile(mut s: Session, context: u64, device: u64) -> u64 needs { Library, Cl, std.Unsafe } fails { Trouble } {

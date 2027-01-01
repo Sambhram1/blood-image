@@ -3,7 +3,7 @@ namespace photon
 /// The place where a ray met a surface. `n` faces the viewer; `flat` is the true surface side,
 /// also facing the viewer. `front` tells whether the viewer is outside.
 @derive(Copy)
-struct Spot { p: V3, n: V3, flat: V3, front: bool, material: u32, panel: u32, fiber: f32, across: f32 = 0.0, thin: bool }
+struct Spot { p: V3, n: V3, flat: V3, front: bool, material: u32, panel: u32, fiber: f32, across: f32 = 0.0, thin: bool, hair: u32 = NOTHING }
 
 priv fn spot_at(w: World, h: Hit, o: V3, d: V3) -> Spot {
     let triangles = w.tris.len().to_u32()
@@ -16,7 +16,7 @@ priv fn spot_at(w: World, h: Hit, o: V3, d: V3) -> Spot {
         let radius = s.ra + (s.rb - s.ra) * h.u
         let (_, z) = hair_frame(along, d)
         let across = -p.sub(s.a.add(s.ab.scaled(h.u))).dot(z) / radius
-        return Spot { p, n: along, flat: V3 {}, front: true, material: 0, panel: NOT_A_PANEL, fiber: radius, across, thin: false }
+        return Spot { p, n: along, flat: V3 {}, front: true, material: 0, panel: NOT_A_PANEL, fiber: radius, across, thin: false, hair: h.prim }
     }
     let out = V3 {}
     let n = V3 {}
@@ -53,8 +53,8 @@ priv fn lifted(p: V3, n: V3, d: V3) -> V3 {
     p.add(n.scaled(if d.dot(n) >= 0.0 { size * 2e-5 } else { size * -2e-5 }))
 }
 
-/// Where a ray towards `to` starts: just off a surface, or past the hair it leaves.
-fn Spot.leave(s: Spot, to: V3) -> V3 { if s.fiber > 0.0 { s.p.add(to.scaled(s.fiber * 2.5)) } else { lifted(s.p, s.flat, to) } }
+/// Where a ray towards `to` starts: just off a surface, or right at a hair, which `hair` then excludes.
+fn Spot.leave(s: Spot, to: V3) -> V3 { if s.fiber > 0.0 { s.p } else { lifted(s.p, s.flat, to) } }
 
 /// Whether `to` leads away from the solid side. Hair and thin sheets have none.
 fn Spot.open_to(s: Spot, to: V3) -> bool { s.fiber > 0.0 || s.thin || to.dot(s.flat) > 0.0 }
@@ -143,12 +143,14 @@ priv fn hair_frame(along: V3, d: V3) -> (V3, V3) {
     (z.cross(along), z)
 }
 
-/// Roughness along and around the hair, and the tilt of its scales in radians.
+/// Roughness along and around the hair.
 priv const HAIR_LONG: f32 = 0.3
 
 priv const HAIR_ROUND: f32 = 0.35
 
-priv const SCALE_TILT: f32 = 0.035
+/// Tilt of the scales in radians. Hairs run from root to tip and scales open towards the tip, so
+/// reflected light leans to the root: negative in the published formulas.
+priv const SCALE_TILT: f32 = -0.035
 
 priv const HAIR_IOR: f32 = 1.55
 

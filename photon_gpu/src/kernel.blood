@@ -27,8 +27,7 @@ typedef struct { float corner[3], u[3], v[3], n[3], glow[3], area; } Panel;
 
 typedef struct {
     __constant Settings *set;
-    __global const float *bounds;
-    __global const uint *children;
+    __global const uint *nodes;
     __global const uint *order;
     __global const float *shapes;
     __global const float *shades;
@@ -121,7 +120,7 @@ float4 perlin(uint seed, float3 p) {
     return v * 1.15470054f;
 }
 
-float4 fractal(uint seed, float3 p, uint octaves) {
+__attribute__((noinline)) float4 fractal(uint seed, float3 p, uint octaves) {
     float freq = 1.0f, amp = 1.0f, total = 0.0f;
     float4 sum = (float4)(0.0f);
     for (uint i = 0; i < octaves; i++) {
@@ -143,7 +142,7 @@ float3 picture(World w, uint i, float u, float v, float3 around) {
     return t.xyz + around * (1.0f - t.w);
 }
 
-float3 surface_color(World w, __global const Material *m, float3 p) {
+__attribute__((noinline)) float3 surface_color(World w, __global const Material *m, float3 p) {
     float3 a = V3(m->a), b = V3(m->b);
     if (m->kind == 0) return a;
     if (m->kind == 1) {
@@ -175,12 +174,12 @@ typedef struct { float t; uint slot; float u, v; } Hit;
 
 float safe_inverse(float v) { return fabs(v) < 1e-12f ? (v < 0.0f ? -1e12f : 1e12f) : 1.0f / v; }
 
-void meet(World w, uint slot, float3 o, float3 d, bool solid, Hit *best) {
+void meet(World w, uint slot, float3 o, float3 d, bool solid, uint left, Hit *best) {
     uint prim = w.order[slot];
     __global const float *s = w.shapes + slot * 9;
     float3 a = vload3(0, s), e1 = vload3(1, s);
     if (prim >= w.set->solids) {
-        if (solid) return;
+        if (solid || (left != NOTHING && prim + 1 >= left && prim <= left + 1)) return;
         float3 f = o - a;
         float along = dot(d, e1), start = dot(d, f), bend = dot(e1, e1) - along * along;
         float k = bend > 1e-14f ? clamp((dot(e1, f) - along * start) / bend, 0.0f, 1.0f) : 0.0f;
@@ -214,38 +213,37 @@ void meet(World w, uint slot, float3 o, float3 d, bool solid, Hit *best) {
     }
 }
 
-Hit search(World w, float3 o, float3 d, float far, bool any, bool solid, uint *trouble) {
+Hit search(World w, float3 o, float3 d, float far, bool any, bool solid, uint left, uint *trouble) {
     Hit best = { far, NOTHING, 0.0f, 0.0f };
     if (w.set->shapes == 0) return best;
     float ix = safe_inverse(d.x), iy = safe_inverse(d.y), iz = safe_inverse(d.z);
-    uint sx = ix < 0.0f ? 8 : 0, sy = iy < 0.0f ? 8 : 0, sz = iz < 0.0f ? 8 : 0;
+    bool sx = ix < 0.0f, sy = iy < 0.0f, sz = iz < 0.0f;
     uint stack[DEEP];
     float reach[DEEP];
     uint depth = 0, at = 0;
     while (true) {
         if ((at & LEAF) == 0) {
-            __global const float *b = w.bounds + at * 48;
-            float8 enter = fmax(fmax((vload8(0, b + sx) - o.x) * ix, (vload8(0, b + 16 + sy) - o.y) * iy), fmax((vload8(0, b + 32 + sz) - o.z) * iz, 0.0f));
-            float8 leave = fmin(fmin((vload8(0, b + 8 - sx) - o.x) * ix, (vload8(0, b + 24 - sy) - o.y) * iy), fmin((vload8(0, b + 40 - sz) - o.z) * iz, best.t)) * 1.0000004f;
-            float from[8];
-            float till[8];
-            vstore8(enter, 0, from);
-            vstore8(leave, 0, till);
+            __global const uint *q = w.nodes + at * 28;
+            uint8 head = vload8(0, q);
+            float3 corner = as_float3(head.s012) - o, grid = as_float3(head.s345);
+            uint4 qx = vload4(0, q + 8), qy = vload4(0, q + 12), qz = vload4(0, q + 16);
+            uint8 c = vload8(0, q + 20);
+#define SIDE(v, k, axis, i) ((convert_float8(as_uchar8(k ? v.zw : v.xy)) * grid.axis + corner.axis) * i)
+            float8 enter = fmax(fmax(SIDE(qx, sx, x, ix), SIDE(qy, sy, y, iy)), fmax(SIDE(qz, sz, z, iz), 0.0f));
+            float8 leave = fmin(fmin(SIDE(qx, !sx, x, ix), SIDE(qy, !sy, y, iy)), fmin(SIDE(qz, !sz, z, iz), best.t)) * 1.000001f;
             float nearest = INFINITY;
             uint follow = NOTHING;
-            __global const uint *c = w.children + at * 8;
-            for (uint k = 0; k < 8; k++) {
-                if (!(from[k] <= till[k])) continue;
-                uint child = c[k];
-                if (follow == NOTHING) { follow = child; nearest = from[k]; continue; }
-                if (depth >= DEEP) { *trouble = 1; continue; }
-                if (from[k] < nearest) { stack[depth] = follow; reach[depth++] = nearest; follow = child; nearest = from[k]; }
-                else { stack[depth] = child; reach[depth++] = from[k]; }
-            }
+            // Written out, because arrays with a running index live in slow memory.
+#define CHILD(k) if (enter.s##k <= leave.s##k) { \
+                if (follow == NOTHING) { follow = c.s##k; nearest = enter.s##k; } \
+                else if (depth >= DEEP) *trouble = 1; \
+                else if (enter.s##k < nearest) { stack[depth] = follow; reach[depth++] = nearest; follow = c.s##k; nearest = enter.s##k; } \
+                else { stack[depth] = c.s##k; reach[depth++] = enter.s##k; } }
+            CHILD(0) CHILD(1) CHILD(2) CHILD(3) CHILD(4) CHILD(5) CHILD(6) CHILD(7)
             if (follow != NOTHING) { at = follow; continue; }
         } else {
             uint first = at & 0x07FFFFFFu, count = (at >> 27) & 15u;
-            for (uint i = first; i < first + count; i++) meet(w, i, o, d, solid, &best);
+            for (uint i = first; i < first + count; i++) meet(w, i, o, d, solid, left, &best);
             if (any && best.slot != NOTHING) return best;
         }
         while (true) {
@@ -317,7 +315,7 @@ float3 lifted(float3 p, float3 n, float3 d) {
     return p + n * (dot(d, n) >= 0.0f ? size * 2e-5f : size * -2e-5f);
 }
 
-float3 leave(const Spot *s, float3 to) { return s->fiber > 0.0f ? s->p + to * (s->fiber * 2.5f) : lifted(s->p, s->flat, to); }
+float3 leave(const Spot *s, float3 to) { return s->fiber > 0.0f ? s->p : lifted(s->p, s->flat, to); }
 bool open_to(const Spot *s, float3 to) { return s->fiber > 0.0f || s->thin || dot(to, s->flat) > 0.0f; }
 
 typedef struct {
@@ -418,7 +416,7 @@ void chalk(float3 n, Finish *f) {
 
 #define HAIR_LONG 0.3f
 #define HAIR_ROUND 0.35f
-#define SCALE_TILT 0.035f
+#define SCALE_TILT (-0.035f)
 #define HAIR_IOR 1.55f
 
 float hair_absorb(float c) {
@@ -663,12 +661,13 @@ float2 under_skin(float tint, float reach) {
 
 enum { VIEW, SHADOW, SKIN };
 
-__kernel void render(__constant Settings *set, __global const float *bounds, __global const uint *children, __global const uint *order,
+__kernel void render(__constant Settings *set, __global const uint *nodes, __global const uint *order,
     __global const float *shapes, __global const float *shades, __global const uint *balls, __global const float *hairs,
     __global const Material *materials, __global const Panel *panels, __global const uint *pictures, __global const float4 *texels,
     __global const float2 *kept, __global float *film, __global uint *troubles, uint first, uint last) {
-    World w = { set, bounds, children, order, shapes, shades, balls, hairs, materials, panels, pictures, texels, kept };
+    World w = { set, nodes, order, shapes, shades, balls, hairs, materials, panels, pictures, texels, kept };
     uint x = get_global_id(0), y = get_global_id(1), trouble = 0;
+    if (x >= set->width || y >= set->height) return;
     ulong pixel = (ulong)y * set->width + x, seed = ((ulong)set->seed_hi << 32) | set->seed_lo;
     __global float *out = film + pixel * 20;
     if (out[18] != 0.0f) return;
@@ -678,7 +677,8 @@ __kernel void render(__constant Settings *set, __global const float *bounds, __g
     float3 sum = V3(out), half_sum = V3(out + 3), albedo = V3(out + 6), albedo_half = V3(out + 9), normal = V3(out + 12);
     float depth_sum = out[15], squares = out[16];
 
-    uint n = first, depth = 0, mode = VIEW, step = 0;
+    // `left` is the hair piece that the ray leaves: it cannot meet it again.
+    uint n = first, depth = 0, mode = VIEW, step = 0, left = NOTHING;
     bool fresh = true, exact = true, onward = false;
     ulong r = 0;
     float density = 0.0f, far = INFINITY;
@@ -702,9 +702,9 @@ __kernel void render(__constant Settings *set, __global const float *bounds, __g
             }
             d = unit(d);
             light = BLACK; share = WHITE; before = albedo;
-            density = 0.0f; exact = true; depth = 0; mode = VIEW; far = INFINITY;
+            density = 0.0f; exact = true; depth = 0; mode = VIEW; far = INFINITY; left = NOTHING;
         }
-        Hit h = search(w, o, d, far, mode == SHADOW, mode == SKIN, &trouble);
+        Hit h = search(w, o, d, far, mode == SHADOW, mode == SKIN, left, &trouble);
         bool ended = false, lit = false;
         Spot s;
         Finish f;
@@ -813,6 +813,7 @@ __kernel void render(__constant Settings *set, __global const float *bounds, __g
         if (lit) {
             // Aim at a lamp, then choose where the path goes on, in the order the processor does.
             bool skin = mode == SKIN, hair = s.fiber > 0.0f;
+            left = hair ? order[h.slot] : NOTHING;
             bool clear_glass = !skin && !hair && materials[s.material].transmission >= 1.0f;
             float3 so = o, sd = d, value = BLACK;
             float reach = 0.0f;

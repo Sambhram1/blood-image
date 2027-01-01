@@ -4,16 +4,17 @@ namespace scenes
 /// without denoising and the raw light as `out/NAME.exr`.
 /// It uses the graphics card, or all processor cores where there is none.
 /// Arguments: `[samples] [scale] [tolerance]`, for example `16 0.5` for a quick look at half size.
-/// The environment variable `PHOTON=cpu` keeps the work on the processor.
+/// The environment variable `PHOTON=cpu` keeps the work on the processor, and `PHOTON_BOUNCES` sets
+/// how often one path may turn (12).
 pub fn shoot(w: photon.World, name: str, width: u32, height: u32) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, photon_gpu.Library, photon_gpu.Cl } fails { visual.Error, std.sys.IoError } {
     let samples = number(0, 256.0).to_u32()
     let scale = number(1, 1.0)
     let t0 = std.perf.now_ns()
     for i in w.inspect() { std.sys.Stdio.eprintln("issue: ${i.kind} in ${i.subject}: ${i.detail}") }
     let t1 = std.perf.now_ns()
-    let film = render(w, photon.RenderOptions { width: (width.to_f32() * scale).to_u32(), height: (height.to_f32() * scale).to_u32(), samples, tolerance: number(2, 0.0) })
+    let film = render(w, photon.RenderOptions { width: (width.to_f32() * scale).to_u32(), height: (height.to_f32() * scale).to_u32(), samples, tolerance: number(2, 0.0), clamp: 5.0, bounces: (std.num.parse_f64(std.sys.Env.var("PHOTON_BOUNCES") ?? "") ?? 12.0).to_u32() })
     let t2 = std.perf.now_ns()
-    let clean = film.denoised(0.65)
+    let clean = film.denoised(0.45)
     let t3 = std.perf.now_ns()
     std.sys.Stdio.eprintln("$name: ${film.width}x${film.height}, ${film.mean_samples()} of $samples samples, ${w.size()} shapes; inspect ${(t1 - t0) / 1_000_000} ms, render ${(t2 - t1) / 1_000_000} ms, denoise ${(t3 - t2) / 1_000_000} ms")
     film.develop(.Film)?.save("out/${name}_raw.png")?
@@ -25,7 +26,7 @@ priv fn render(w: photon.World, options: photon.RenderOptions) -> photon.Film ne
     if (std.sys.Env.var("PHOTON") ?? "") == "cpu" { return w.render(options) }
     try {
         let shot = photon_gpu.render(w, options)?
-        std.sys.Stdio.eprintln("${shot.device}: set up in ${shot.setup_ms} ms, traced in ${shot.render_ms} ms")
+        std.sys.Stdio.eprintln("${shot.device}: kernel ${shot.compile_ms} ms, world ${shot.parcel_ms} ms, copy ${shot.copy_ms} ms, trace ${shot.render_ms} ms")
         shot.film
     } catch {
         e => {

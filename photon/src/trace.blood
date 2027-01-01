@@ -91,8 +91,10 @@ priv fn follow(w: World, bvh: Bvh, from: V3, towards: V3, options: RenderOptions
     let share = v3(1.0, 1.0, 1.0)
     let density: f32 = 0.0
     let exact = true
+    let left = NOTHING
     for depth in 0..options.bounces + 1 {
-        let h = bvh.hit(w, o, d, 0.0, std.f32.INFINITY)
+        let h = bvh.hit_from(w, o, d, left)
+        left = NOTHING
         if depth == 0 {
             if w.haze is .Some(air) {
                 let clear = if h.prim == NOTHING { 0.0 } else { std.f32.exp2(-h.t / air.half) }
@@ -122,6 +124,7 @@ priv fn follow(w: World, bvh: Bvh, from: V3, towards: V3, options: RenderOptions
                 share = share.scaled(1.0 / keep)
             }
             o = s.leave(b.to)
+            left = s.hair
             d = b.to
             continue
         }
@@ -264,7 +267,7 @@ priv fn aimed(w: World, bvh: Bvh, s: Spot, f: Finish, mut r: Rng) -> V3 {
         let facing = -to.dot(p.n)
         if facing <= 0.0 || !s.open_to(to) { return V3 {} }
         let (value, density) = f.weigh(to)
-        if value.luma() <= 0.0 || bvh.blocked(w, s.leave(to), to, 0.0, distance * 0.9995) { return V3 {} }
+        if value.luma() <= 0.0 || bvh.blocked(w, s.leave(to), to, distance * 0.9995, s.hair) { return V3 {} }
         let chance = distance * distance / (facing * p.area * count)
         return value.mul(p.glow).scaled(1.0 / (chance + density))
     }
@@ -276,7 +279,7 @@ priv fn aimed(w: World, bvh: Bvh, s: Spot, f: Finish, mut r: Rng) -> V3 {
     let to = axis.add(x.scaled(a * k)).add(y.scaled(b * k)).unit()
     if !s.open_to(to) { return V3 {} }
     let (value, _) = f.weigh(to)
-    if value.luma() <= 0.0 || bvh.blocked(w, s.leave(to), to, 0.0, std.f32.INFINITY) { return V3 {} }
+    if value.luma() <= 0.0 || bvh.blocked(w, s.leave(to), to, std.f32.INFINITY, s.hair) { return V3 {} }
     value.mul(sun.strength).scaled(count)
 }
 
